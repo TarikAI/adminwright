@@ -10,12 +10,19 @@ Run:  python -m unittest discover -s tests -v
 
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
+
+from cli_helpers import acm
+from test_hooks import BASH, agent_type
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = SKILL_ROOT / ".claude-plugin" / "plugin.json"
 MARKETPLACE = SKILL_ROOT / ".claude-plugin" / "marketplace.json"
+LAUNCHER = SKILL_ROOT / "hooks" / "adminwright-hook.sh"
+HOOKS_JSON = SKILL_ROOT / "hooks" / "hooks.json"
 SUPPORTED_AGENT_KEYS = {
     "name", "description", "model", "effort", "maxTurns", "autoCompactWindow", "tools",
     "disallowedTools", "skills", "memory", "background", "omitClaudeMd", "isolation", "color",
@@ -177,6 +184,108 @@ class TestPluginContents(unittest.TestCase):
 
     def test_skill_entry_point_exists(self):
         self.assertTrue((SKILL_ROOT / "SKILL.md").is_file())
+
+
+class TestPluginHooks(unittest.TestCase):
+    """hooks/hooks.json loads by default; plugin.json and the marketplace entry must not
+    declare it again (a manifest `hooks` key merges with the default file, so the hooks
+    would run twice). Checked against code.claude.com/docs/en/plugins-reference, 2026-11-19.
+    """
+
+    def test_the_hooks_file_is_not_declared_twice(self):
+        self.assertNotIn("hooks", load(PLUGIN))
+        for entry in load(MARKETPLACE).get("plugins", []):
+            self.assertNotIn("hooks", entry)
+
+
+class TestLauncherFile(unittest.TestCase):
+    def test_the_launcher_is_lf_and_bash_3_2_clean(self):
+        data = LAUNCHER.read_bytes()
+        self.assertNotIn(b"\r", data, "the launcher must be LF")
+        self.assertTrue(data.startswith(b"#!/usr/bin/env bash\n"))
+        text = data.decode("utf-8")
+        for bash4 in (",,", "^^", "declare -A", "mapfile", "readarray", "${input@"):
+            self.assertNotIn(bash4, text, "bash 3.2 (macOS) has no " + bash4)
+
+    @unittest.skipIf(BASH is None, "no POSIX bash here")
+    def test_the_launcher_parses(self):
+        done = subprocess.run([BASH, "-n", LAUNCHER.as_posix()], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_launcher_is_executable_in_git(self):
+        if not (SKILL_ROOT / ".git").exists() or shutil.which("git") is None:
+            self.skipTest("not a git checkout")
+        done = subprocess.run(["git", "-C", str(SKILL_ROOT), "ls-files", "-s", "--", "hooks/adminwright-hook.sh"],
+                              capture_output=True, text=True)
+        if not done.stdout.strip():
+            self.skipTest("the launcher is not committed yet")
+        self.assertTrue(done.stdout.startswith("100755"), "git update-index --chmod=+x hooks/adminwright-hook.sh")
+
+
+class TestHooksJson(unittest.TestCase):
+    def setUp(self):
+        self.config = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+
+    def handlers(self):
+        for event, groups in self.config["hooks"].items():
+            for group in groups:
+                for handler in group["hooks"]:
+                    yield event, group, handler
+
+    def test_the_shape_the_docs_require(self):
+        self.assertEqual(set(self.config), {"description", "hooks"})
+        self.assertEqual(set(self.config["hooks"]), {"PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop"})
+        for event, group, handler in self.handlers():
+            with self.subTest(event=event):
+                self.assertEqual(set(group), {"matcher", "hooks"})
+                self.assertEqual(handler["type"], "command")
+                self.assertEqual(handler["shell"], "bash")
+                self.assertIsInstance(handler["timeout"], int)
+                self.assertNotIn("args", handler, "shell form: exec form needs a real .exe on Windows")
+
+    def test_every_command_runs_the_launcher_with_a_known_event(self):
+        events = {"PreToolUse": "pre-tool-use", "PostToolUse": "post-tool-use",
+                  "SubagentStart": "subagent-start", "SubagentStop": "subagent-stop"}
+        for event, _group, handler in self.handlers():
+            with self.subTest(event=event):
+                self.assertEqual(handler["command"],
+                                 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh" ' + events[event])
+                self.assertIn(events[event], acm.HOOK_EVENTS)
+                self.assertEqual(acm.HOOK_EVENTS[events[event]], event)
+        self.assertTrue(LAUNCHER.is_file())
+        self.assertTrue((SKILL_ROOT / "scripts" / "admin_console_manifest.py").is_file())
+
+    def test_tool_hooks_fail_open(self):
+        for event, _group, handler in self.handlers():
+            if event != "SubagentStop":  # onFailure has no effect there (hooks reference)
+                self.assertEqual(handler.get("onFailure"), "continue", event)
+
+    def test_tool_matchers_are_exact_names(self):
+        import re
+        exact = re.compile(r"^[A-Za-z0-9_\- ,|]+$")  # the docs' exact-match character set
+        for event, expected in (("PreToolUse", {"Write", "Edit", "NotebookEdit", "Agent"}),
+                                ("PostToolUse", {"Agent"})):
+            (group,) = self.config["hooks"][event]
+            self.assertRegex(group["matcher"], exact)
+            self.assertEqual(set(group["matcher"].split("|")), expected)
+        self.assertEqual(set(acm.HOOK_WRITE_TOOLS) | {acm.HOOK_DISPATCH_TOOL},
+                         {"Write", "Edit", "NotebookEdit", "Agent"})
+
+    def test_agent_matchers_are_anchored_and_name_exactly_the_five_roles(self):
+        import re
+        for event in ("SubagentStart", "SubagentStop"):
+            (group,) = self.config["hooks"][event]
+            matcher = group["matcher"]
+            self.assertTrue(matcher.startswith("^") and matcher.endswith("$"),
+                            event + ": a plugin-scoped name is a regex; unanchored it matches other agents")
+            pattern = re.compile(matcher)
+            for role in acm.AGENT_ROLES:
+                self.assertTrue(pattern.search(agent_type(role)), role)
+            for other in ("", "Explore", "adminwright:adminwright-harvester", "adminwright-qa",
+                          "adminwright:adminwright-qa-extra", "x-adminwright:adminwright-qa",
+                          "adminwright:adminwright-qa\nx"):
+                self.assertIsNone(pattern.search(other), repr(other))
+
 
 
 if __name__ == "__main__":

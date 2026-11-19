@@ -1,0 +1,60 @@
+{
+  "description": "adminwright: keeps its role agents inside their write surfaces and runs each role's exit check when it stops. Exits at once for any other agent or session; ADMINWRIGHT_HOOKS=off turns it off.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|NotebookEdit|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh\" pre-tool-use",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh\" post-tool-use",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "^adminwright:adminwright-(architect|implementer|ux-reviewer|security|qa)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh\" subagent-start",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^adminwright:adminwright-(architect|implementer|ux-reviewer|security|qa)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh\" subagent-stop",
+            "shell": "bash",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

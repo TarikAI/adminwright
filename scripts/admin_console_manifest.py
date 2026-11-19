@@ -6,7 +6,8 @@
 Standard library only. Runs on Windows and POSIX.
 
 Commands: init, migrate, validate, report, coverage, emit, add, set, remove, rename,
-claim, release-claim, review-scope, harvest, promote, store, lesson.
+claim, release-claim, review-scope, harvest, promote, store, lesson, and `hook`
+(the Claude Code plugin hooks' entry point, which always exits 0).
 
 Exit codes: 0 ok, 1 findings at error severity, 2 usage or IO failure,
 3 capability claim conflict.
@@ -7912,6 +7913,11 @@ def scope_mirror_path(top, manifest_path, agent_id):
     directory is what a check trusts when the two disagree.
     """
     git_dir = Path(git_text(top, "rev-parse", "--absolute-git-dir").strip())
+    return scope_mirror_in(git_dir, manifest_path, agent_id)
+
+
+def scope_mirror_in(git_dir, manifest_path, agent_id):
+    """scope_mirror_path for a git directory already known (the hooks ask git once)."""
     key = hashlib.sha256(
         (comparable_path(manifest_path) + "\0" + agent_id).encode("utf-8")
     ).hexdigest()[:16]
@@ -8220,6 +8226,573 @@ def cmd_review_scope(args):
         return 1
     print("review-scope: " + args.agent + " (" + role + ") touched " + str(len(touched))
           + " path(s) since " + base[:12] + ", all within a reviewer's write surface")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# plugin hooks (Claude Code): `hook <event>`, run by hooks/adminwright-hook.sh
+# --------------------------------------------------------------------------
+#
+# The hooks run on every Write, Edit, NotebookEdit and Agent call in every session
+# that has the plugin enabled, so the rules are: act only on an adminwright role
+# agent, refuse only what a rule below matches positively, and on anything not
+# understood (a missing field, an unreadable manifest, no git, an exception) allow
+# and print nothing. The verdict is JSON on stdout; the exit code is always 0.
+# The write-surface rules reuse review-scope's helpers, so the hook refuses
+# nothing that the after-the-fact check would let through.
+
+HOOK_AGENT_PREFIX = "adminwright:adminwright-"
+HOOK_EVENTS = {
+    "pre-tool-use": "PreToolUse",
+    "post-tool-use": "PostToolUse",
+    "subagent-start": "SubagentStart",
+    "subagent-stop": "SubagentStop",
+}
+HOOK_WRITE_TOOLS = ("Write", "Edit", "NotebookEdit")
+HOOK_DISPATCH_TOOL = "Agent"
+HOOK_READ_ONLY_AGENT = "Explore"  # the built-in read-only search agent
+HOOK_GIT_TIMEOUT = 5
+HOOK_CHECK_TIMEOUT = 90
+HOOK_STALE_SECONDS = 24 * 3600
+HOOK_REASON_LIMIT = 4000
+HOOK_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
+HOOK_ID_PATTERN = re.compile(r"^[^\x00-\x1f]{1,200}$")
+
+
+def hooks_disabled():
+    return os.environ.get("ADMINWRIGHT_HOOKS", "").strip().lower() == "off"
+
+
+def hook_role(agent_type):
+    """The adminwright role a plugin agent type names, or None for any other agent."""
+    if not isinstance(agent_type, str) or not agent_type.startswith(HOOK_AGENT_PREFIX):
+        return None
+    role = agent_type[len(HOOK_AGENT_PREFIX):]
+    return role if role in AGENT_ROLES else None
+
+
+def hook_valid_id(value):
+    return isinstance(value, str) and bool(HOOK_ID_PATTERN.match(value))
+
+
+def hook_native_path(raw):
+    """A Git Bash spelling (/c/Users/...) as the Windows path it names."""
+    if os.name == "nt":
+        match = re.match(r"^/([A-Za-z])(?=/|$)", raw)
+        if match:
+            return match.group(1) + ":" + raw[2:]
+    return raw
+
+
+def hook_resolve(raw, cwd):
+    """The real path a tool call names, resolved against the session's directory, or None."""
+    if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+        return None
+    path = Path(hook_native_path(raw.strip()))
+    if not path.is_absolute():
+        if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd:
+            return None
+        base = Path(hook_native_path(cwd.strip()))
+        if not base.is_absolute():
+            return None
+        path = base / path
+    return Path(os.path.realpath(str(path)))
+
+
+def hook_find_manifest(cwd):
+    """`.admin-console/manifest.json` in the session's directory or the nearest parent."""
+    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd:
+        return None
+    here = Path(hook_native_path(cwd.strip()))
+    if not here.is_absolute():
+        return None
+    here = Path(os.path.realpath(str(here)))
+    for folder in [here] + list(here.parents):
+        candidate = folder / ".admin-console" / "manifest.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def hook_git(cwd, *args):
+    """(exit code, stdout) of a git command, or None when git cannot run."""
+    try:
+        done = subprocess.run(["git", "-C", str(cwd)] + list(args), stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=HOOK_GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def hook_run_cli(*args):
+    """(exit code, output) of this script run as a command, or (None, '') when it cannot run."""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        done = subprocess.run([sys.executable, str(Path(__file__).resolve())] + [str(a) for a in args],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=HOOK_CHECK_TIMEOUT,
+                              env=env)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, ""
+    return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace").strip()
+
+
+def hook_scope_agent(agent_id):
+    """The review-scope id under which a hook records a reviewer's starting point."""
+    return "hook-" + agent_id
+
+
+def hook_state_path(manifest_path, agent_id):
+    return manifest_path.parent / "locks" / (
+        "hook-" + re.sub(r"[^A-Za-z0-9._-]", "_", agent_id) + ".state.json")
+
+
+def hook_read_state(path):
+    try:
+        state = loads_bounded(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def hook_write_state(path, state):
+    try:
+        write_json(path, state)
+    except OSError:
+        pass
+
+
+def hook_deny(reason):
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}
+
+
+def hook_names_a_manifest(target, manifest_path):
+    if manifest_path is not None and comparable_path(target) == comparable_path(manifest_path):
+        return True
+    return target.name.lower() == "manifest.json" and target.parent.name.lower() == ".admin-console"
+
+
+def hook_pre_tool_use(payload, role):
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    if tool == HOOK_DISPATCH_TOOL:
+        if role != "architect":
+            return None
+        kind = tool_input.get("subagent_type")
+        if kind == HOOK_READ_ONLY_AGENT or (kind is not None and not isinstance(kind, str)):
+            return None
+        # Without a subagent_type the Agent tool falls back to general-purpose.
+        return hook_deny(
+            "adminwright: the architect dispatches only the read-only " + HOOK_READ_ONLY_AGENT
+            + " agent, not '" + (kind or "general-purpose") + "'. Record the work in the build order "
+            "(dec.build-order) and return; the orchestrating session dispatches the other passes."
+        )
+    if tool not in HOOK_WRITE_TOOLS:
+        return None
+    raw = tool_input.get("file_path")
+    if tool == "NotebookEdit" and tool_input.get("notebook_path") is not None:
+        raw = tool_input.get("notebook_path")
+    cwd = payload.get("cwd")
+    target = hook_resolve(raw, cwd)
+    if target is None:
+        return None
+    manifest_path = hook_find_manifest(cwd)
+    if hook_names_a_manifest(target, manifest_path):
+        return hook_deny(
+            "adminwright: no agent edits the manifest by hand; a whole-file write drops every change "
+            "other agents made since you read it. Use the CLI instead (add, set, set --append, "
+            "remove), which writes it under a lock."
+        )
+    if role not in REVIEWER_ROLES or manifest_path is None:
+        return None
+    return hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path)
+
+
+def hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path):
+    """A reviewer's write, judged by the rules review-scope applies after the pass."""
+    root = manifest_path.parent.parent
+    ctarget = comparable_path(target)
+    if not path_within(ctarget, comparable_path(root)):
+        return None
+    try:
+        manifest = load_json(manifest_path)
+    except ManifestError:
+        return None
+    found = hook_git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+    if found is None or found[0] != 0:
+        return None  # no git: review-scope cannot run here either
+    lines = [line.strip() for line in found[1].splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    top, git_dir = Path(lines[0]), Path(lines[1])
+    if not path_within(ctarget, comparable_path(top)):
+        return None
+    rel = Path(os.path.relpath(str(target), os.path.realpath(str(top)))).as_posix()
+    if rel.startswith("../") or rel == "..":
+        return None
+    manifest_dir = manifest_path.parent
+
+    if target.parent.name in ("worklog", "worklogs") and (
+            comparable_path(target.parent.parent) == comparable_path(manifest_dir)):
+        owner = find_agent(manifest, target.stem) if target.suffix.lower() == ".md" else None
+        owner_role = text_of(owner.get("role")) if owner else ""
+        if owner is not None and owner_role not in REVIEWER_ROLES:
+            return hook_deny(
+                "adminwright: " + rel + " is the worklog of " + target.stem + ", a registered "
+                + (owner_role or "agent") + "; a reviewer writes only its own worklog. Record what you "
+                "found as a gap (add --kind gap) instead."
+            )
+        return None
+    if inside_manifest_dir(target, manifest_dir, manifest_path):
+        return None
+    if REPORT_PATH_PATTERN.search(rel):
+        return None
+
+    baseline = None
+    agent_id = payload.get("agent_id")
+    if hook_valid_id(agent_id):
+        scope_agent = hook_scope_agent(agent_id)
+        for source in (scope_mirror_in(git_dir, manifest_path, scope_agent),
+                       scope_baseline_path(manifest_path, scope_agent)):
+            if source.is_file():
+                try:
+                    baseline = read_scope_baseline(source)
+                except ManifestError:
+                    baseline = None
+                break
+    if baseline is not None:
+        base = baseline["head"]
+    else:
+        head = hook_git(top, "rev-parse", "--verify", "-q", "HEAD")
+        base = head[1].strip() if head is not None and head[0] == 0 else ""
+    # Whether the file existed when the pass began: committed at its base, or
+    # uncommitted work recorded in its starting point. A file the pass created
+    # itself is new; without a starting point an untracked file counts as new.
+    existed = bool(baseline is not None and dict(baseline["paths"]).get(rel) is not None)
+    if not existed and base:
+        probe = hook_git(top, "cat-file", "-e", base + ":" + rel)
+        existed = probe is not None and probe[0] == 0
+    suffix = target.suffix.lower()
+
+    if existed:
+        evidence = set(str_items(baseline.get("evidence"))) if baseline is not None else set()
+        try:
+            evidence |= cited_evidence_files(manifest, project_root_of(manifest_path, manifest))
+        except (OSError, ValueError):
+            pass
+        if (os.path.normcase(str(target)) in evidence and suffix not in SOURCE_SUFFIXES
+                and not non_evidence_reason(target, "gate")):
+            return None
+        if role == "qa" and target.is_file() and looks_like_test_file(target, read_head(target), rel):
+            return hook_deny(
+                "adminwright: qa adds tests and never changes an existing one (" + rel + "). File a gap "
+                "(add --kind gap) for an implementer to change it under its own claim."
+            )
+        return hook_deny(
+            "adminwright: a " + role + " pass does not change files that existed before it began ("
+            + rel + "). File a gap (add --kind gap) naming the file and the defect; an implementer "
+            "changes it under its own claim."
+        )
+    if suffix not in SOURCE_SUFFIXES:
+        return None
+    if role == "qa":
+        body = tool_input.get("content") if tool == "Write" else None
+        if not isinstance(body, str):
+            body = read_head(target) if target.is_file() else ""
+        if looks_like_test_file(target, body, rel) or TEST_DIR_PATTERN.search(rel):
+            return None
+    ignored = hook_git(top, "check-ignore", "-q", "--", rel)
+    if ignored is not None and ignored[0] == 0 and not IGNORED_CONFIG_PATTERN.search(rel):
+        return None  # git-ignored output, which review-scope does not see either
+    if role == "qa":
+        return hook_deny(
+            "adminwright: qa adds new test files, and " + rel + " is not one (a test needs a test name "
+            "or folder and a test call). If it is a fix, file a gap (add --kind gap) for an implementer."
+        )
+    return hook_deny(
+        "adminwright: a " + role + " pass writes no source code (" + rel + "). File a gap (add --kind "
+        "gap) for the defect; an implementer writes the fix under its own claim."
+    )
+
+
+def hook_subagent_start(payload, role):
+    """Record when a role agent began: the agents[] ids then, and a reviewer's review-scope start."""
+    agent_id = payload.get("agent_id")
+    if not hook_valid_id(agent_id):
+        return None
+    manifest_path = hook_find_manifest(payload.get("cwd"))
+    if manifest_path is None:
+        return None
+    state_path = hook_state_path(manifest_path, agent_id)
+    state = hook_read_state(state_path)
+    if state is None:
+        try:
+            manifest = load_json(manifest_path)
+        except ManifestError:
+            manifest = {}
+        state = {
+            "agentId": agent_id,
+            "role": role,
+            "started": time.time(),
+            "stopped": None,
+            "agents": sorted({text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")} - {""}),
+        }
+    else:
+        state["stopped"] = None  # a resumed subagent keeps its first starting point
+    hook_write_state(state_path, state)
+    if role in REVIEWER_ROLES and not scope_baseline_path(manifest_path, hook_scope_agent(agent_id)).is_file():
+        hook_run_cli("review-scope", "--manifest", manifest_path, "--agent", hook_scope_agent(agent_id),
+                     "--role", role, "--start")
+    return None
+
+
+def hook_overlapping(state_dir, state, role, agent_id, now):
+    """Whether another agent of this role ran at any time during this one's pass."""
+    try:
+        started = float(state.get("started"))
+    except (TypeError, ValueError):
+        return True
+    for path in state_dir.glob("hook-*.state.json"):
+        other = hook_read_state(path)
+        if not other or other.get("role") != role or other.get("agentId") == agent_id:
+            continue
+        try:
+            other_start = float(other.get("started"))
+            other_stop = None if other.get("stopped") is None else float(other.get("stopped"))
+        except (TypeError, ValueError):
+            return True
+        if other_stop is None and now - other_start > HOOK_STALE_SECONDS:
+            continue  # a session that ended without a stop event
+        if other_start < now and (other_stop is None or other_stop > started):
+            return True
+    return False
+
+
+def hook_transcript_names(transcript_path, agent):
+    """Whether the subagent's own transcript mentions the adminwright id."""
+    if not isinstance(transcript_path, str) or not transcript_path.strip() or "\0" in transcript_path:
+        return False
+    path = Path(os.path.expanduser(hook_native_path(transcript_path.strip())))
+    try:
+        with open(str(path), "rb") as handle:
+            text = handle.read(HOOK_TRANSCRIPT_LIMIT).decode("utf-8", "replace")
+    except OSError:
+        return False
+    return re.search(r"(?<![A-Za-z0-9._-])" + re.escape(agent) + r"(?![A-Za-z0-9._-])", text) is not None
+
+
+def hook_identify(payload, state, manifest, manifest_path, role, now):
+    """The adminwright agent id of this pass, only when it is certain; else None.
+
+    Certain means: exactly one agents[] record of this role appeared during the pass,
+    no other agent of the role was running at the same time, and the id appears in
+    the subagent's own transcript (its dispatch prompt or its own commands).
+    """
+    if not state or state.get("role") != role:
+        return None
+    before = set(str_items(state.get("agents")))
+    new = [text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")
+           if text_of(item.get("role")) == role and text_of(item.get("id")) not in before]
+    new = [agent for agent in new if agent]
+    if len(new) != 1:
+        return None
+    if hook_overlapping(manifest_path.parent / "locks", state, role, payload.get("agent_id"), now):
+        return None
+    if not hook_transcript_names(payload.get("agent_transcript_path"), new[0]):
+        return None
+    return new[0]
+
+
+def hook_claims_held(worklog):
+    """Every token on the worklog's `claims-held:` lines (a superset of the ids it lists)."""
+    listed = set()
+    for line in read_head(worklog).splitlines():
+        match = re.match(r"^\s*claims-held\s*:(.*)$", line)
+        if match:
+            listed.update(re.findall(r"[A-Za-z0-9][A-Za-z0-9._:-]*", match.group(1).split("#", 1)[0]))
+    return listed
+
+
+def hook_identity_findings(manifest, manifest_path, agent):
+    """What a finished pass must leave behind (multi-agent.md, Handoff and return)."""
+    findings = []
+    manifest_dir = manifest_path.parent
+    worklog = None
+    for folder in ("worklog", "worklogs"):
+        candidate = manifest_dir / folder / (agent + ".md")
+        if candidate.is_file():
+            worklog = candidate
+            break
+    if worklog is None or not read_head(worklog).strip():
+        findings.append("no worklog at .admin-console/worklog/" + agent + ".md; write it before you stop.")
+    record = find_agent(manifest, agent)
+    status = text_of(record.get("status")) if record else ""
+    if status not in ("done", "handed-off"):
+        findings.append("agents[" + agent + "].status is '" + (status or "unset") + "'; set it to done or "
+                        "handed-off.")
+    held = sorted(locks_held_by(manifest_dir / "locks", agent))
+    listed = hook_claims_held(worklog) if worklog is not None else set()
+    unlisted = [cid for cid in held if cid not in listed]
+    if unlisted:
+        findings.append("still holding claim locks on " + ", ".join(unlisted) + " that the worklog's "
+                        "claims-held line does not list; release-claim them, or list each with a reason.")
+    return findings
+
+
+def hook_unregistered_worklogs(manifest, manifest_path):
+    """--ignore arguments for worklogs whose owner is not in agents[] (possibly the reviewer's own).
+
+    The hook's starting point is keyed by the runtime agent id, so review-scope cannot
+    recognise the reviewer's own worklog by name; a registered reviewer's is excused
+    already, and an implementer's still counts.
+    """
+    known = {text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")}
+    found = hook_git(manifest_path.parent, "rev-parse", "--show-toplevel")
+    if found is None or found[0] != 0 or not found[1].strip():
+        return []
+    top = os.path.realpath(found[1].strip())
+    ignores = []
+    for folder in ("worklog", "worklogs"):
+        directory = manifest_path.parent / folder
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.md")):
+            if path.stem in known:
+                continue
+            rel = Path(os.path.relpath(os.path.realpath(str(path)), top)).as_posix()
+            ignores += ["--ignore", re.sub(r"([\[\]*?])", r"[\1]", rel)]
+    return ignores
+
+
+def hook_subagent_stop(payload, role):
+    """Run the role's exit check; keep the subagent working once if it fails."""
+    agent_id = payload.get("agent_id")
+    if not hook_valid_id(agent_id):
+        return None
+    manifest_path = hook_find_manifest(payload.get("cwd"))
+    if manifest_path is None:
+        return None
+    now = time.time()
+    state_path = hook_state_path(manifest_path, agent_id)
+    state = hook_read_state(state_path)
+    try:
+        manifest = load_json(manifest_path)
+    except ManifestError:
+        manifest = None
+    findings = []
+    if role == "architect":
+        code, text = hook_run_cli("validate", "--manifest", manifest_path, "--phase", "plan")
+        if code == 1:
+            findings.append("`validate --phase plan` exits 1:\n" + text)
+    elif role in REVIEWER_ROLES and manifest is not None:
+        code, text = hook_run_cli("review-scope", "--manifest", manifest_path, "--agent",
+                                  hook_scope_agent(agent_id), *hook_unregistered_worklogs(manifest, manifest_path))
+        if code == 1:
+            findings.append("`review-scope` exits 1:\n" + text)
+    if manifest is not None:
+        agent = hook_identify(payload, state, manifest, manifest_path, role, now)
+        if agent:
+            findings += ["agent " + agent + ": " + line for line in hook_identity_findings(manifest, manifest_path, agent)]
+    if not findings:
+        if state is not None:
+            state["stopped"] = now
+            state.pop("failure", None)
+            hook_write_state(state_path, state)
+        return None
+    report = "\n".join(findings)
+    if len(report) > HOOK_REASON_LIMIT:
+        report = report[:HOOK_REASON_LIMIT] + "\n[...]"
+    if payload.get("stop_hook_active") is not True:
+        return {
+            "decision": "block",
+            "reason": (
+                "adminwright exit check for this " + role + " pass (plugin hook) failed:\n" + report
+                + "\nFix what is yours to fix and finish your handoff. If you cannot, record why "
+                "(a gap, or your agents[] status handed-off) and stop; this check does not hold you "
+                "a second time."
+            ),
+        }
+    if state is not None:
+        state["stopped"] = now
+        state["failure"] = report
+        state["reported"] = False
+        hook_write_state(state_path, state)
+    return {"systemMessage": "adminwright: the " + role + " pass " + agent_id + " stopped with its exit "
+                             "check still failing:\n" + report}
+
+
+def hook_post_tool_use(payload):
+    """Tell the dispatching session when a foreground role agent stopped with a failing check."""
+    if payload.get("tool_name") != HOOK_DISPATCH_TOOL:
+        return None
+    tool_input = payload.get("tool_input")
+    response = payload.get("tool_response")
+    if not isinstance(tool_input, dict) or not isinstance(response, dict):
+        return None
+    role = hook_role(tool_input.get("subagent_type"))
+    agent_id = response.get("agentId")
+    if role is None or not hook_valid_id(agent_id):
+        return None
+    manifest_path = hook_find_manifest(payload.get("cwd"))
+    if manifest_path is None:
+        return None
+    state_path = hook_state_path(manifest_path, agent_id)
+    state = hook_read_state(state_path)
+    if not state or not isinstance(state.get("failure"), str) or state.get("reported") is not False:
+        return None
+    state["reported"] = True
+    hook_write_state(state_path, state)
+    return {"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": (
+            "adminwright: the " + role + " pass " + agent_id + " stopped with its exit check still "
+            "failing, so its report is not a finished pass. Check it as Dispatch and verify says "
+            "before starting the next pass:\n" + state["failure"]
+        ),
+    }}
+
+
+def hook_dispatch(event, payload):
+    expected = HOOK_EVENTS.get(event)
+    if expected is None or not isinstance(payload, dict):
+        return None
+    if payload.get("hook_event_name", expected) != expected:
+        return None
+    if event == "post-tool-use":
+        return hook_post_tool_use(payload)
+    role = hook_role(payload.get("agent_type"))
+    if role is None:
+        return None
+    if event == "pre-tool-use":
+        return hook_pre_tool_use(payload, role)
+    if event == "subagent-start":
+        return hook_subagent_start(payload, role)
+    return hook_subagent_stop(payload, role)
+
+
+def run_hook(argv):
+    """`hook <event>`: read the hook input from stdin, print a verdict, exit 0 whatever happens."""
+    try:
+        if hooks_disabled():
+            return 0
+        data = sys.stdin.buffer.read()
+        text = data.decode("utf-8")
+        if text.startswith("﻿"):
+            text = text[1:]
+        if not text.strip():
+            return 0
+        verdict = hook_dispatch(argv[0] if argv else "", loads_bounded(text))
+        if verdict:
+            sys.stdout.write(json.dumps(verdict, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+    except BaseException:  # noqa: BLE001 - a hook that fails must fail open, silently
+        pass
     return 0
 
 
@@ -9848,6 +10421,20 @@ def build_parser():
     scope_parser.add_argument("--project-root", help="defaults to the manifest's project root")
     scope_parser.set_defaults(func=cmd_review_scope)
 
+    hook_parser = subparsers.add_parser(
+        "hook",
+        help="Claude Code plugin hook: read the hook input on stdin, print a verdict (always exits 0)",
+        description=(
+            "Run by hooks/adminwright-hook.sh, not by hand. Acts only for adminwright role agents: "
+            "refuses a hand edit of the manifest, a reviewer's write outside its surface and an "
+            "architect's dispatch of anything but Explore, and runs each role's exit check when it "
+            "stops. Anything it does not understand is allowed silently. ADMINWRIGHT_HOOKS=off "
+            "turns it off."
+        ),
+    )
+    hook_parser.add_argument("event", choices=sorted(HOOK_EVENTS))
+    hook_parser.set_defaults(func=lambda args: run_hook([args.event]))
+
     release_parser = subparsers.add_parser("release-claim", help="Release capability ownership")
     release_parser.add_argument("--manifest", required=True, help="path to manifest.json")
     release_parser.add_argument("--agent", required=True, help="the agent releasing its claims")
@@ -10066,6 +10653,10 @@ class ReaderSafeStdout:
 
 
 def main():
+    # A hook must exit 0 whatever argv and stdin hold, so it bypasses argparse,
+    # whose usage errors exit 2 (an exit 2 from a hook blocks the tool call).
+    if sys.argv[1:2] == ["hook"] and not {"-h", "--help"} & set(sys.argv[2:]):
+        return run_hook(sys.argv[2:])
     configure_console()
     parser = build_parser()
     args = parser.parse_args()
