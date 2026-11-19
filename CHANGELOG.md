@@ -18,7 +18,7 @@ therefore says which rule set judged it, even on an install that updated in betw
 - **`hooks/hooks.json`**: Claude Code plugin hooks that act on the five role agents
   (`adminwright:adminwright-<role>`) and on nothing else. A bash launcher,
   `hooks/adminwright-hook.sh`, exits before any interpreter starts for every other call
-  (about 50 ms on Windows with Git Bash) and exits 0 silently when no Python 3 is found; the
+  (about 70 ms on Windows with Git Bash) and exits 0 silently when no Python 3 is found; the
   decisions are made by a new subcommand, `admin_console_manifest.py hook <event>`, which
   reads the hook input on stdin, prints a JSON verdict and always exits 0.
   - `PreToolUse` on Write, Edit and NotebookEdit: every role is refused a write to

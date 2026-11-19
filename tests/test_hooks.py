@@ -170,6 +170,14 @@ class TestManifestIsNeverHandEdited(HookCase):
         elsewhere = self.tmp / "other" / ".admin-console" / "manifest.json"
         self.assertDenied(self.pre("implementer", "Write", elsewhere))
 
+    def test_builders_are_held_to_the_manifest_rule_only(self):
+        for role in ("architect", "implementer"):
+            for tool, rel in (("Write", "src/users.ts"), ("Edit", "src/users.ts"), ("Write", "src/new.ts"),
+                              ("Write", "tests/user.spec.ts"), ("Write", ".admin-console/worklog/ux-1.md"),
+                              ("Write", "docs/admin-build-order.md")):
+                with self.subTest(role=role, tool=tool, rel=rel):
+                    self.assertAllowed(self.pre(role, tool, self.root / rel))
+
     def test_the_manifest_s_neighbours_are_not_the_manifest(self):
         for rel in (".admin-console/worklog/impl-1.md", ".admin-console/manifest.json.bak",
                     "docs/manifest.json"):

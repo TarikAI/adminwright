@@ -225,7 +225,7 @@ own frontmatter cannot carry hooks (Claude Code ignores `hooks` there), so they 
 plugin-wide and fire on every Write, Edit, NotebookEdit and Agent call in every session.
 The launcher, `hooks/adminwright-hook.sh`, exits before any interpreter starts unless the
 call comes from one of the five role agents, `adminwright:adminwright-<role>`; that check
-costs about 50 ms a call on Windows with Git Bash. For a role agent it runs
+costs about 70 ms a call on Windows with Git Bash, about half of it starting the shell. For a role agent it runs
 `scripts/admin_console_manifest.py hook <event>`:
 
 | Event | Role | What the hook does |

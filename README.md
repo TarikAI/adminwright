@@ -280,7 +280,7 @@ rule-set hash, so a stale copy is visible in any transcript.
 
 The plugin also registers hooks ([hooks/hooks.json](hooks/hooks.json)). In a session that is
 not running one of adminwright's role agents they do nothing but a quick check of each Write,
-Edit, NotebookEdit and Agent call, about 50 ms on Windows with Git Bash, and they need bash
+Edit, NotebookEdit and Agent call, about 70 ms on Windows with Git Bash, and they need bash
 (Git Bash on Windows) and Python 3 to do anything at all. For the role agents they refuse a
 hand edit of the manifest and a reviewer's file write outside its write surface, and run
 each role's exit check when it stops; see

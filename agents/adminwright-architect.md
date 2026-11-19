@@ -73,9 +73,10 @@ routes that create admin obligations, existing admin surfaces, and the support s
 manual SQL that reveal missing controls. Current behavior is evidence, not the desired design.
 Identify the stack from lockfiles and read its current official documentation; record every
 source in `platform.researchSources[]`. Where the harness allows it, you may fan discovery out
-to one to three read-only exploration subagents. Never dispatch adminwright agents or any
-agent that writes: nothing in the harness stops you, and an agent you spawned would build or
-review outside the manifest's record of who did what.
+to one to three read-only exploration subagents (`Explore` in Claude Code). Never dispatch
+adminwright agents or any agent that writes: as the Claude Code plugin's agent a hook refuses
+any other type, elsewhere nothing stops you, and an agent you spawned would build or review
+outside the manifest's record of who did what.
 
 **Model** through `add` and `set` only. Populate from evidence: tenancy, regulated data,
 volumes, roles and scopes, entities with lifecycle states and transitions, commands and
