@@ -53,6 +53,10 @@ report. Check each pass yourself before starting the next:
   `review-scope --agent <id>` when it returns;
 - after qa, the release gates.
 
+In Claude Code the plugin's hooks run the architect's and reviewers' checks when each pass
+stops, and hold the pass once if they fail ([Plugin hooks](#plugin-hooks-claude-code) below).
+Run the checks above anyway: the hooks cover only what they can see.
+
 The orchestrating session never edits product code, because its fixes would skip review.
 Subagents cannot ask the user anything: a decision only a human can make comes back as an
 `assumed` decision and a `blocked` gap for you to put to the user.
@@ -161,18 +165,22 @@ A reviewer must not edit the code it reviews, yet it still writes its worklog, e
 the manifest, and qa writes new tests, so file writes and the shell stay available. `Agent` is
 removed from every agent but the architect: a subagent can dispatch subagents, and a
 "reviewer" an implementer spawned under a new id would defeat the independence rule
-invisibly. Removing Edit is a signal, not a guard: Write rewrites a whole file and the shell
-can change anything, so a reviewer can still change product code in every harness, Claude
-Code included. What catches it is `review-scope`, which the orchestrator runs after a review
-pass and which lists every file the reviewer changed that a reviewer may not. It works the
-same in every harness, and only after the fact. The other harnesses lose even the signal. None of them can say "no
+invisibly. The architect keeps `Agent` for read-only exploration; in Claude Code the plugin's
+hook refuses it any other agent type. Removing Edit alone is a signal, not a guard: Write rewrites a whole file and the
+shell can change anything. In Claude Code the plugin's `PreToolUse` hook adds the guard for
+the file tools: it refuses a reviewer's Write outside its write surface before it lands
+([Plugin hooks](#plugin-hooks-claude-code) below). It does not parse shell commands, so a
+reviewer can still change product code through the shell in Claude Code, and through any
+tool in every other harness. What catches that is `review-scope`, which the orchestrator runs
+after a review pass and which lists every file the reviewer changed that a reviewer may not.
+It works the same in every harness, and only after the fact. The other harnesses lose even the signal. None of them can say "no
 edit tool, writes allowed" in a project file, and their coarser switches — opencode's
 `permission.edit`, Codex's `sandbox_mode`, Cursor's `readonly` — would block the worklog
 and manifest writes too, so the installer maps the guard to none of them:
 
 | Harness | Guard | What the harness offers |
 |---|---|---|
-| Claude Code | Enforced | Only the tool removal: `disallowedTools` takes away Edit and NotebookEdit, while Write and the shell remain and can change any file. `review-scope` is the check |
+| Claude Code | Enforced | `disallowedTools` takes away Edit and NotebookEdit, and the plugin's hook refuses a Write outside the reviewer's write surface. The shell is not checked before it runs; `review-scope` is the check for it |
 | opencode | Not enforced | `permission.edit` gates `edit`, `write` and `apply_patch` together; path patterns under it can scope a reviewer's writes by hand |
 | Codex | Not enforced | No per-tool switch for edits; `sandbox_mode = "read-only"` blocks every write, and a parent session's live sandbox settings override the agent file |
 | Gemini CLI | Not enforced by the installer | `tools` is an allowlist of validated names (omitted, it inherits every tool), so dropping `replace` means listing all the others; a user-level policy rule does it cleanly (below) — project-level policies are currently disabled |
@@ -209,6 +217,40 @@ decision = "deny"
 priority = 500
 denyMessage = "adminwright reviewers file gaps; they do not edit the code they review"
 ```
+
+### Plugin hooks (Claude Code)
+
+The plugin registers hooks in [`../hooks/hooks.json`](../hooks/hooks.json). A plugin agent's
+own frontmatter cannot carry hooks (Claude Code ignores `hooks` there), so they are
+plugin-wide and fire on every Write, Edit, NotebookEdit and Agent call in every session.
+The launcher, `hooks/adminwright-hook.sh`, exits before any interpreter starts unless the
+call comes from one of the five role agents, `adminwright:adminwright-<role>`; that check
+costs about 50 ms a call on Windows with Git Bash. For a role agent it runs
+`scripts/admin_console_manifest.py hook <event>`:
+
+| Event | Role | What the hook does |
+|---|---|---|
+| `PreToolUse` (Write, Edit, NotebookEdit) | every role | Refuses a write to `.admin-console/manifest.json`: use the CLI |
+| `PreToolUse` (Write, Edit, NotebookEdit) | ux-reviewer, security, qa | Allows the manifest folder's working files (another registered agent's worklog excepted), `docs/admin-*.md`, cited evidence and new files that are not source. Refuses a file that existed when the pass began, and new source; qa may add new tests but not change an existing one. These are `review-scope`'s rules, with the same helpers |
+| `PreToolUse` (Agent) | architect | Refuses dispatching any agent type but `Explore` |
+| `SubagentStart` | the five | Records the agents[] ids, and a reviewer's `review-scope` starting point under `hook-<runtime agent id>` |
+| `SubagentStop` | the five | Runs the architect's `validate --phase plan` or a reviewer's `review-scope`; where the pass's agent id is certain (one new agents[] entry of its role, no other agent of the role running, the id in its transcript), also checks its worklog, its `done` or `handed-off` status and its claim locks. A failure keeps the agent working once, with the findings as its next instruction; if the check still fails at the next stop, the user is shown the findings |
+| `PostToolUse` (Agent) | the five | When a foreground pass stopped with its check still failing, adds the findings to the dispatching session's context. A background pass returns no result through the tool, so there only the user's message carries them |
+
+What they do not do:
+
+- **Shell commands are not parsed.** A write through Bash or PowerShell is not refused; the
+  stop check's `review-scope` reports it afterwards.
+- **Only Claude Code, only the plugin.** Other harnesses, and copies installed with
+  `--harness claude-code` (bare `adminwright-<role>` names), get no hooks. `review-scope`
+  remains the check that works everywhere; run it as the dispatch table says.
+- **They fail open.** No Python 3, no bash, no git, no manifest, an unreadable manifest,
+  unknown input or an error inside the hook: the call is allowed and nothing is printed. A
+  refusal only ever comes from a rule above that matched.
+
+To turn them off for a session or a machine, set `ADMINWRIGHT_HOOKS=off` in the environment
+(for example in the `env` block of `~/.claude/settings.json`). Disabling the plugin removes
+them with everything else.
 
 ### Dispatch names and working trees
 

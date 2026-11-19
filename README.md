@@ -103,7 +103,8 @@ across machines on a shared checkout.
 Five roles with defined boundaries, in pass order: `architect`, `implementer`, `ux-reviewer`,
 `security`, `qa`. One rule matters most — **the agent that implements a capability never marks
 it reviewed.** The validator enforces the review states, and `review-scope` checks from git
-that a review pass changed only what a reviewer may, in every harness. A single agent runs
+that a review pass changed only what a reviewer may, in every harness; in Claude Code the
+plugin's hooks also refuse a reviewer's file write outside that surface as it happens. A single agent runs
 the roles in sequence, re-reading the code rather than recalling it.
 
 The roles ship as ready-to-dispatch agents in [`agents/`](agents/) — the five above plus
@@ -209,6 +210,8 @@ SKILL.md                    the spine — phase-gated, routes to everything
 INTEGRATIONS.md             optional DesignArchitect + Open Code Review wiring
 agents/                     six dispatchable role agents (architect, implementer,
                             ux-reviewer, qa, security, harvester) + cross-harness docs
+hooks/                      Claude Code plugin hooks: the reviewer write surface and
+                            each role's exit check, enforced as the agents work
 references/                 16 files: discovery, archetypes, architecture, security,
                             experience, verification, build order, stack adapters,
                             buy-vs-build, data model, multi-agent, manifest CLI, test
@@ -274,6 +277,15 @@ commit you are running (a plugin install reports the commit its cache folder is 
 a copied or vendored skill reports `unknown`), and every `validate` summary line carries it
 together with the
 rule-set hash, so a stale copy is visible in any transcript.
+
+The plugin also registers hooks ([hooks/hooks.json](hooks/hooks.json)). In a session that is
+not running one of adminwright's role agents they do nothing but a quick check of each Write,
+Edit, NotebookEdit and Agent call, about 50 ms on Windows with Git Bash, and they need bash
+(Git Bash on Windows) and Python 3 to do anything at all. For the role agents they refuse a
+hand edit of the manifest and a reviewer's file write outside its write surface, and run
+each role's exit check when it stops; see
+[agents/README.md](agents/README.md#plugin-hooks-claude-code). Set `ADMINWRIGHT_HOOKS=off` in
+the environment to turn them off.
 
 ### Every other harness
 

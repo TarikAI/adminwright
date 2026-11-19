@@ -13,6 +13,41 @@ therefore says which rule set judged it, even on an install that updated in betw
 
 ## [Unreleased]
 
+### Plugin hooks for the reviewer write surface
+
+- **`hooks/hooks.json`**: Claude Code plugin hooks that act on the five role agents
+  (`adminwright:adminwright-<role>`) and on nothing else. A bash launcher,
+  `hooks/adminwright-hook.sh`, exits before any interpreter starts for every other call
+  (about 50 ms on Windows with Git Bash) and exits 0 silently when no Python 3 is found; the
+  decisions are made by a new subcommand, `admin_console_manifest.py hook <event>`, which
+  reads the hook input on stdin, prints a JSON verdict and always exits 0.
+  - `PreToolUse` on Write, Edit and NotebookEdit: every role is refused a write to
+    `.admin-console/manifest.json`. ux-reviewer, security and qa are refused a file that
+    existed when the pass began and any new source file, with the manifest folder's working
+    files (another registered agent's worklog excepted), `docs/admin-*.md`, cited evidence and
+    git-ignored output allowed, and qa allowed new test files but not an existing test. These
+    are `review-scope`'s rules through its own helpers, so the hook refuses nothing the check
+    would pass.
+  - `PreToolUse` on Agent: the architect is refused any agent type but `Explore`.
+  - `SubagentStart`: records the `agents[]` ids, and a reviewer's `review-scope` starting
+    point under `hook-<runtime agent id>`; a resumed subagent keeps its first one.
+  - `SubagentStop`: the architect's `validate --phase plan`, a reviewer's `review-scope`, and,
+    where the pass's agent id is certain, its worklog, its `done`/`handed-off` status and its
+    claim locks. A failure keeps the subagent working once with the findings; a second
+    failure is shown to the user, and `PostToolUse` on Agent adds it to the dispatching
+    session's context for a foreground pass.
+  - Fails open on everything it does not understand: other agents, the main session, bad or
+    non-UTF-8 input, no manifest, an unreadable manifest, no git, a path outside the project,
+    an exception. `ADMINWRIGHT_HOOKS=off` turns every hook into a no-op. Shell commands are
+    not parsed; `review-scope` stays the check for them and for every other harness.
+- No validator rule changed, so the `rulesetVersion` hash is unchanged. What newly fails is
+  a tool call, not a manifest: in Claude Code a role agent's Write to the manifest, a
+  reviewer's out-of-surface Write or Edit, and an architect's non-`Explore` dispatch are
+  refused before they run.
+- Docs: `references/multi-agent.md`, `agents/README.md` (a new "Plugin hooks" section, and
+  the reviewer-guard row for Claude Code), the three reviewer agents, `README.md`,
+  `SECURITY.md` (the hooks are in scope) and `ROADMAP.md`.
+
 ### Audit of 2026-11-17
 
 Six read-only audits (rules, commands, helper scripts, guidance, agents and evals, schema

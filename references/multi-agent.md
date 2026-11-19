@@ -234,6 +234,14 @@ For a reviewer, run `review-scope --agent <id> --role <role> --start` before dis
 | any reviewer | `review-scope --agent <id>`, which must exit 0 |
 | qa, for a release | `validate --phase release` and `coverage`, which must exit 0 |
 
+**Plugin hooks (Claude Code only).** With the plugin enabled, its hooks act on the five role agents (`adminwright:adminwright-<role>`) and on nothing else:
+
+- Before a Write, Edit or NotebookEdit, any role is refused the manifest itself. A reviewer is also refused a file that existed when its pass began and any new source file, as `review-scope` judges them: the manifest folder's working files, `docs/admin-*.md` and cited evidence stay allowed, and qa may add new test files but not change an existing test. The architect is refused dispatching any agent but `Explore`.
+- When a reviewer starts, its own `review-scope` starting point is recorded under the id `hook-<runtime agent id>`, so the stop check below has one even if the `--start` above was missed.
+- When a role agent stops, its check runs: the architect's `validate --phase plan`, a reviewer's `review-scope`, and, where its agent id is certain, its worklog, `agents[]` status and claim locks. A failure keeps the agent working once with the findings as its next instruction. If it still fails at the next stop, the user is shown the findings, and a foreground dispatch also returns them to you with the result.
+
+The hooks do not parse shell commands, so a write through Bash or PowerShell gets past them until the stop check. They do not exist in other harnesses, or for copies installed with `--harness claude-code`. Run the checks in the table regardless: `review-scope` is the check that works everywhere. `ADMINWRIGHT_HOOKS=off` in the environment turns them off.
+
 The orchestrating session never edits product code: its fixes would skip review. A decision only a human can make comes back as an `assumed` decision and a `blocked` gap. Ask the human, then record the answer yourself.
 
 Dispatch the harvester as its own agent type (`adminwright:adminwright-harvester` in Claude Code), with the digest. A fork of your session inherits the chat and so needs no digest, but it is not the harvester: it never loads the harvester's file, model or tool settings. If a harness can only fork, tell the fork to read the harvester's agent file and follow it, and not to dispatch agents.
