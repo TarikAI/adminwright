@@ -412,8 +412,14 @@ class TestMonorepo(HookCase):
         self.assertAllowed(self.pre("implementer", "Write", self.mono / "apps" / "billing" / "other.json",
                                     cwd=self.mono))
 
+    def test_a_manifest_above_the_file_alone_governs_a_reviewer_s_write(self):
+        for app in ("admin", "billing"):
+            with self.subTest(app=app):
+                self.assertDenied(self.pre("security", "Write", self.mono / "apps" / app / "src" / "new.ts",
+                                           cwd=self.mono), "source")
+
     def test_a_manifest_neither_above_the_session_nor_above_the_file_is_not_found(self):
-        # Documented: from the repository root, apps/admin's manifest governs nothing the hook can see.
+        # Documented: from the repository root, apps/admin's manifest does not govern packages/api.
         x_ts = self.mono / "packages" / "api" / "src" / "x.ts"
         self.assertAllowed(self.pre("security", "Write", x_ts, cwd=self.mono))
 
