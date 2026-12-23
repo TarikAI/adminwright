@@ -13,6 +13,57 @@ therefore says which rule set judged it, even on an install that updated in betw
 
 ## [Unreleased]
 
+### Plugin hooks for the reviewer write surface
+
+- **`hooks/hooks.json`**: Claude Code plugin hooks that act on the five role agents
+  (`adminwright:adminwright-<role>`) and on nothing else. hooks.json sources a POSIX
+  launcher, `hooks/adminwright-hook.sh`, into the hook's own shell. It starts Python only
+  when the hook input holds the `agent_type` key followed by the text
+  `"adminwright:adminwright-` (always so for a role agent, rarely for another agent whose
+  written content quotes it), costs about 60 ms a call on Windows with Git Bash, and exits 0
+  silently when no Python 3 is found. The decisions are made by a new subcommand,
+  `admin_console_manifest.py hook <event>`, which reads the hook input on stdin, prints a
+  JSON verdict and always exits 0.
+  - `PreToolUse` on Write, Edit and NotebookEdit: every role is refused a write to a
+    manifest the hook can find, in or above the session's folder or the written file's
+    folder (`.admin-console/manifest.json`, or a manifest of any name beside its schema
+    copy; the other events look only in or above the session's folder). A reviewer's write is allowed exactly where `review-scope`, run right after it,
+    would not flag the path: `review-scope` and the hook now judge a path with one function,
+    `reviewer_change_verdict`. The one allowance made before the fact is a new log, report
+    or image the pass has yet to cite. Reviewers are also refused the git directory and
+    network paths. Windows spellings (`\\?\`, `\\?\UNC\`, the local `C$` share, trailing dots
+    and spaces, alternate data streams) are normalised first, and the manifest's
+    `projectRoot` decides what is inside the project.
+  - `PreToolUse` on Agent: the architect is refused any agent type but `Explore`.
+  - `SubagentStart`: records the `agents[]` ids, and a reviewer's `review-scope` starting
+    point under `hook-<runtime agent id>`; a resumed subagent keeps its first one. Records
+    of passes idle for a day are removed.
+  - `SubagentStop`: the architect's `validate --phase plan`, a reviewer's `review-scope`, and,
+    where the pass's agent id is certain, its worklog, its `done`/`handed-off` status and its
+    claim locks. A failure holds the subagent once, across resumes, with the findings. A
+    reviewer is never told to revert a file the hook cannot attribute: when an architect or
+    implementer worked during its pass, its `review-scope` findings are only reported;
+    otherwise it is asked to restore what it changed, or to say it changed nothing. What
+    still fails is shown to the user, and `PostToolUse` on Agent adds it to the dispatching
+    session's context for a foreground pass.
+  - Fails open on everything it does not understand: other agents, the main session, bad or
+    non-UTF-8 input, no manifest, an unreadable manifest, no git, a path outside the project,
+    an exception. `ADMINWRIGHT_HOOKS=off` turns every hook into a no-op. Shell commands are
+    not parsed, and an architect continuing an agent through `SendMessage` is not checked;
+    `review-scope` stays the check for shell writes and for every other harness.
+- `review-scope` newly fails: a git-ignored `.gitignore` a reviewer adds or changes. One
+  holding `*` ignores itself and everything beside it, so it hid both from the check. Its
+  per-path judgement moved into `reviewer_change_verdict`, which the hook shares, and is
+  otherwise unchanged.
+- No validator rule changed, so the `rulesetVersion` hash is unchanged. What newly fails is
+  a tool call, not a manifest: in Claude Code a role agent's Write to the manifest, a
+  reviewer's out-of-surface Write or Edit, and an architect's non-`Explore` dispatch are
+  refused before they run.
+- Docs: `references/multi-agent.md`, `references/manifest-cli.md`, `agents/README.md` (a new
+  "Plugin hooks" section, and the reviewer-guard row for Claude Code), the three reviewer
+  agents and the architect, `README.md`, `SECURITY.md` (the hooks are in scope) and
+  `ROADMAP.md`.
+
 ### Audit of 2026-11-17
 
 Six read-only audits (rules, commands, helper scripts, guidance, agents and evals, schema

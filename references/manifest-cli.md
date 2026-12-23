@@ -34,6 +34,7 @@ Exit codes: 0 clean; 1 the manifest was read and has findings at error severity;
 | `add`, `set`, `remove`, `rename` | the only way to change the manifest |
 | `claim`, `release-claim` | take and give back capabilities |
 | `review-scope` | checks from git what a reviewer pass changed |
+| `hook <event>` | the Claude Code plugin hooks' entry point; `hooks/adminwright-hook.sh` runs it, never a person or an agent |
 | `harvest`, `promote`, `store`, `lesson` | the learning loop; see [skill-evolution.md](skill-evolution.md) |
 
 ## Adding and changing entries
@@ -111,7 +112,7 @@ A claim is refused on either of the last rows. Deleting a lock file does not fre
 
 ## Checking a reviewer pass
 
-Tool restrictions on reviewers are advisory in Claude Code and absent in other harnesses. `review-scope` checks the working tree itself:
+In Claude Code the plugin's hooks refuse a reviewer's file write outside its write surface, but not a shell command, and other harnesses have no such guard (see [multi-agent.md](multi-agent.md#dispatch-and-verify)). `review-scope` checks the working tree itself, in every harness:
 
 <!-- doc-test: skip -->
 ```text

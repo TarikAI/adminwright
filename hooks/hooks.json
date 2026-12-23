@@ -1,0 +1,60 @@
+{
+  "description": "adminwright: keeps its role agents inside their write surfaces and runs each role's exit check when it stops. Any other agent or session pays only a text check of the hook input; ADMINWRIGHT_HOOKS=off turns it off.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|NotebookEdit|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "adminwright_root=\"${CLAUDE_PLUGIN_ROOT}\"; adminwright_event=pre-tool-use; if [ -f \"$adminwright_root/hooks/adminwright-hook.sh\" ]; then . \"$adminwright_root/hooks/adminwright-hook.sh\"; fi",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "adminwright_root=\"${CLAUDE_PLUGIN_ROOT}\"; adminwright_event=post-tool-use; if [ -f \"$adminwright_root/hooks/adminwright-hook.sh\" ]; then . \"$adminwright_root/hooks/adminwright-hook.sh\"; fi",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "^adminwright:adminwright-(architect|implementer|ux-reviewer|security|qa)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "adminwright_root=\"${CLAUDE_PLUGIN_ROOT}\"; adminwright_event=subagent-start; if [ -f \"$adminwright_root/hooks/adminwright-hook.sh\" ]; then . \"$adminwright_root/hooks/adminwright-hook.sh\"; fi",
+            "shell": "bash",
+            "onFailure": "continue",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^adminwright:adminwright-(architect|implementer|ux-reviewer|security|qa)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "adminwright_root=\"${CLAUDE_PLUGIN_ROOT}\"; adminwright_event=subagent-stop; if [ -f \"$adminwright_root/hooks/adminwright-hook.sh\" ]; then . \"$adminwright_root/hooks/adminwright-hook.sh\"; fi",
+            "shell": "bash",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

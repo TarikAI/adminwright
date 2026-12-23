@@ -44,6 +44,11 @@ Everything below has shipped; see [CHANGELOG.md](CHANGELOG.md) for detail.
 - ~~The 2026-11-17 audit~~ — 137 reproduced findings across the gates, the commands, the
   code-review bridge and installer, the guidance, the agents and evals, and the schema pack;
   see the changelog for every tightened rule.
+- ~~Plugin hooks for the reviewer write surface~~ — in Claude Code, `PreToolUse` refuses a
+  hand edit of the manifest, a reviewer's file write outside its surface and an architect's
+  dispatch of anything but `Explore`; `SubagentStop` runs each role's exit check. They fail
+  open, ignore every other agent, and `ADMINWRIGHT_HOOKS=off` turns them off. Shell writes
+  are left to `review-scope`, which still covers every harness after the fact.
 
 ## Next: field test and case study
 
@@ -60,11 +65,8 @@ Still to do from the round-two research:
 
 - **A first full run of the behavioural evals**, on Sonnet and Opus. The suite loads and
   its scaffolds are tested, but no case has run against a live model yet. Record the
-  baseline scores, and tune any grader that turns out noisy.
-- **Plugin hooks for the reviewer write surface.** A `PreToolUse` hook in Claude Code that
-  refuses reviewer writes outside their surface, and one on `SubagentStop` that runs each
-  role's exit check. It would fail open when Python is missing. `review-scope` already
-  covers every harness after the fact.
+  baseline scores, and tune any grader that turns out noisy. Check in that run whether the
+  plugin hooks load in `claude plugin eval` and how the shell cases' scores change with them.
 
 ## Then: release and distribution
 

@@ -22,7 +22,7 @@ is accepted along with a fix timeline.
 ## What counts as a vulnerability here
 
 Adminwright is a skill and a validator, not a running service, so the threat model is narrow.
-Three things genuinely matter:
+Four things genuinely matter:
 
 **1. A validator bypass.** Any way to make a manifest backed by mock data, fabricated
 evidence, or disconnected controls pass `validate --phase release` cleanly. This is the
@@ -45,6 +45,14 @@ pointed at, or execute input would be a real vulnerability.
 `grants.sql` privileges, search-path pinning) is inherited by each of them. That is in
 scope here, unlike a vulnerability in one console's own code. Report it by the private
 route above, not in a public issue.
+
+**4. The Claude Code plugin hooks.** `hooks/hooks.json` runs on every Write, Edit,
+NotebookEdit and Agent call in every session with the plugin enabled. Input that makes a hook
+block a session or agent that is not one of adminwright's role agents, run anything but the
+bundled script, or write outside the project's `.admin-console/` and git directory is in
+scope; so is a Write or Edit by a reviewer agent that lands outside its write surface through
+a path spelling the hook misjudges. A write through the shell is not: the hooks do not parse
+shell commands, by design, and `review-scope` is the check for those.
 
 ## What does not count
 

@@ -205,6 +205,15 @@ class TestReviewScope(ReviewScopeCase):
         code, _out, err = self.scope("solo", "--role", "qa", "--start")
         self.assertEqual(code, 0, err)
 
+    def test_a_gitignore_that_hides_itself_is_still_caught(self):
+        # `*` in a new src/.gitignore ignores the file itself and everything written beside it later.
+        self.assertEqual(self.scope("security-1", "--start")[0], 0)
+        self.touch("src/.gitignore", "*\n")
+        self.touch("src/backdoor.ts", "export const open = true;\n")
+        code, _out, err = self.scope("security-1")
+        self.assertEqual(code, 1, err)
+        self.assertIn("src/.gitignore  (git-ignored configuration)", err)
+
 
 if __name__ == "__main__":
     unittest.main()
