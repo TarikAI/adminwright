@@ -870,8 +870,10 @@ class TestLauncher(HookCase):
                 self.skipTest("no cat.exe beside " + BASH)
         else:
             folder = self.tmp / "cat-only"
-            folder.mkdir()
-            os.symlink(shutil.which("cat"), str(folder / "cat"))
+            # One test calls this several times; build the folder once.
+            folder.mkdir(exist_ok=True)
+            if not (folder / "cat").exists():
+                os.symlink(shutil.which("cat"), str(folder / "cat"))
         for name in ("python", "python3", "py", "python.exe", "python3.exe", "py.exe"):
             if (folder / name).exists():
                 self.skipTest(str(folder) + " holds a Python")
