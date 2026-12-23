@@ -223,28 +223,47 @@ denyMessage = "adminwright reviewers file gaps; they do not edit the code they r
 The plugin registers hooks in [`../hooks/hooks.json`](../hooks/hooks.json). A plugin agent's
 own frontmatter cannot carry hooks (Claude Code ignores `hooks` there), so they are
 plugin-wide and fire on every Write, Edit, NotebookEdit and Agent call in every session.
-The launcher, `hooks/adminwright-hook.sh`, exits before any interpreter starts unless the
-call comes from one of the five role agents, `adminwright:adminwright-<role>`; that check
-costs about 70 ms a call on Windows with Git Bash, about half of it starting the shell. For a role agent it runs
+hooks.json sources the POSIX launcher, `hooks/adminwright-hook.sh`, into the hook's own
+shell. It starts Python only when the hook input holds the key `agent_type` (`subagent_type`
+after an Agent call) followed somewhere by the text `"adminwright:adminwright-`: always so
+for the five role agents, and rarely for another agent whose written content quotes that
+text, which Python then allows. That check costs about 60 ms a call on Windows with Git
+Bash, more than half of it starting the shell. For a role agent it runs
 `scripts/admin_console_manifest.py hook <event>`:
 
 | Event | Role | What the hook does |
 |---|---|---|
-| `PreToolUse` (Write, Edit, NotebookEdit) | every role | Refuses a write to `.admin-console/manifest.json`: use the CLI |
-| `PreToolUse` (Write, Edit, NotebookEdit) | ux-reviewer, security, qa | Allows the manifest folder's working files (another registered agent's worklog excepted), `docs/admin-*.md`, cited evidence and new files that are not source. Refuses a file that existed when the pass began, and new source; qa may add new tests but not change an existing one. These are `review-scope`'s rules, with the same helpers |
+| `PreToolUse` (Write, Edit, NotebookEdit) | every role | Refuses a write to a manifest the hook can find (below): use the CLI |
+| `PreToolUse` (Write, Edit, NotebookEdit) | ux-reviewer, security, qa | Allows a write exactly where `review-scope`, run right after it, would not flag the path: one function decides both. One allowance is made before the fact: a new log, report or image the pass has yet to cite. Refuses the git directory and network paths |
 | `PreToolUse` (Agent) | architect | Refuses dispatching any agent type but `Explore` |
-| `SubagentStart` | the five | Records the agents[] ids, and a reviewer's `review-scope` starting point under `hook-<runtime agent id>` |
-| `SubagentStop` | the five | Runs the architect's `validate --phase plan` or a reviewer's `review-scope`; where the pass's agent id is certain (one new agents[] entry of its role, no other agent of the role running, the id in its transcript), also checks its worklog, its `done` or `handed-off` status and its claim locks. A failure keeps the agent working once, with the findings as its next instruction; if the check still fails at the next stop, the user is shown the findings |
-| `PostToolUse` (Agent) | the five | When a foreground pass stopped with its check still failing, adds the findings to the dispatching session's context. A background pass returns no result through the tool, so there only the user's message carries them |
+| `SubagentStart` | the five | Records the agents[] ids, and a reviewer's `review-scope` starting point under `hook-<runtime agent id>`; removes the hooks' records of passes idle for a day |
+| `SubagentStop` | the five | Runs the architect's `validate --phase plan` or a reviewer's `review-scope`; where the pass's agent id is certain (one new agents[] entry of its role, no other agent of the role running, the id in its transcript), also checks its worklog, its `done` or `handed-off` status and its claim locks. A failure holds the agent once, across resumes, with the findings as its next instruction; what still fails afterwards is shown to the user. A reviewer's `review-scope` findings are never held when an architect or implementer worked during its pass (the hook cannot tell who changed the files), only reported; otherwise the reviewer is asked to restore what it changed and file a gap, or to say it changed nothing |
+| `PostToolUse` (Agent) | the five | When a foreground pass stopped with its check failing, adds the findings to the dispatching session's context. A background pass returns no result through the tool, so there only the user's message carries them |
+
+The hook looks for a manifest in or above the session's folder and in or above the written
+file's folder: `.admin-console/manifest.json`, or a manifest of any name beside its
+`admin-console.manifest.schema.json` copy. The start, stop and dispatch-result hooks have no
+written file, so they look only in or above the session's folder. The manifest's
+`projectRoot` decides what is inside the project. Two limits follow:
+
+- With the session at the repository root and the manifest at
+  `apps/admin/.admin-console/manifest.json`, writes to that manifest and under `apps/admin/`
+  are checked. A reviewer's write elsewhere, such as `packages/api/`, is not, and neither
+  the starting point nor the stop check runs. Run the session in `apps/admin/`, or rely on
+  `review-scope`.
+- A manifest with a non-default file name that is neither above the session's folder nor
+  above the written file cannot be found.
 
 What they do not do:
 
 - **Shell commands are not parsed.** A write through Bash or PowerShell is not refused; the
   stop check's `review-scope` reports it afterwards.
+- **Continuing an agent is not checked.** The architect can resume an agent of another type
+  through `SendMessage`; only a new dispatch through Agent is refused.
 - **Only Claude Code, only the plugin.** Other harnesses, and copies installed with
   `--harness claude-code` (bare `adminwright-<role>` names), get no hooks. `review-scope`
   remains the check that works everywhere; run it as the dispatch table says.
-- **They fail open.** No Python 3, no bash, no git, no manifest, an unreadable manifest,
+- **They fail open.** No Python 3, no shell, no git, no manifest, an unreadable manifest,
   unknown input or an error inside the hook: the call is allowed and nothing is printed. A
   refusal only ever comes from a rule above that matched.
 

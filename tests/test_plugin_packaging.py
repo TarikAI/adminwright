@@ -9,6 +9,7 @@ Run:  python -m unittest discover -s tests -v
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -199,18 +200,27 @@ class TestPluginHooks(unittest.TestCase):
 
 
 class TestLauncherFile(unittest.TestCase):
-    def test_the_launcher_is_lf_and_bash_3_2_clean(self):
+    def test_the_launcher_is_lf_and_posix_sh(self):
+        """hooks.json sources the launcher into Claude Code's own shell, which is sh -c on macOS and
+        Linux (dash on Debian and Ubuntu, where a parse error exits 2 and so blocks the tool call)."""
         data = LAUNCHER.read_bytes()
         self.assertNotIn(b"\r", data, "the launcher must be LF")
-        self.assertTrue(data.startswith(b"#!/usr/bin/env bash\n"))
-        text = data.decode("utf-8")
-        for bash4 in (",,", "^^", "declare -A", "mapfile", "readarray", "${input@"):
-            self.assertNotIn(bash4, text, "bash 3.2 (macOS) has no " + bash4)
+        self.assertTrue(data.startswith(b"#!/bin/sh\n"))
+        code = "\n".join(line for line in data.decode("utf-8").splitlines() if not line.lstrip().startswith("#"))
+        for bashism in ("[[", "<<<", "BASH_SOURCE", "local ", "function ", "declare", "mapfile", "readarray",
+                        "${input@", ",,", "^^", "$'", "pipefail", "source "):
+            self.assertNotIn(bashism, code, "not POSIX sh: " + bashism)
 
-    @unittest.skipIf(BASH is None, "no POSIX bash here")
     def test_the_launcher_parses(self):
-        done = subprocess.run([BASH, "-n", LAUNCHER.as_posix()], capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        shells = [BASH] if BASH else []
+        sh = (Path(BASH).parent / "sh.exe") if (BASH and os.name == "nt") else shutil.which("sh")
+        if sh and Path(str(sh)).is_file():
+            shells.append(str(sh))
+        if not shells:
+            self.skipTest("no POSIX shell here")
+        for shell in shells:
+            done = subprocess.run([shell, "-n", LAUNCHER.as_posix()], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, shell + ": " + done.stderr)
 
     def test_the_launcher_is_executable_in_git(self):
         if not (SKILL_ROOT / ".git").exists() or shutil.which("git") is None:
@@ -248,8 +258,11 @@ class TestHooksJson(unittest.TestCase):
                   "SubagentStart": "subagent-start", "SubagentStop": "subagent-stop"}
         for event, _group, handler in self.handlers():
             with self.subTest(event=event):
+                # Sourced: no second shell and no exec bit; a missing file exits 0, not dash's 2.
                 self.assertEqual(handler["command"],
-                                 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/adminwright-hook.sh" ' + events[event])
+                                 'adminwright_root="${CLAUDE_PLUGIN_ROOT}"; adminwright_event=' + events[event]
+                                 + '; if [ -f "$adminwright_root/hooks/adminwright-hook.sh" ]; then '
+                                 '. "$adminwright_root/hooks/adminwright-hook.sh"; fi')
                 self.assertIn(events[event], acm.HOOK_EVENTS)
                 self.assertEqual(acm.HOOK_EVENTS[events[event]], event)
         self.assertTrue(LAUNCHER.is_file())

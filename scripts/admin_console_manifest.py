@@ -7937,10 +7937,11 @@ def read_scope_baseline(path):
 
 
 # Git-ignored files a reviewer must not change: configuration, which an ignore rule
-# hides from `git status` (`.env`, `*.local*`, settings files). Build output and
-# caches are not listed, so running the project's checks never trips the check.
+# hides from `git status` (`.env`, `*.local*`, settings files), and `.gitignore` files: one
+# that ignores itself (`*`) hides itself and every later file beside it from the check.
+# Build output and caches are not listed, so running the project's checks never trips it.
 IGNORED_CONFIG_PATTERN = re.compile(
-    r"(?:^|/)(?:\.env(?:\.[^/]*)?|[^/]*\.local(?:\.[^/]+)?|[^/]*\.(?:ini|conf|cfg|properties|toml|ya?ml)"
+    r"(?:^|/)(?:\.gitignore|\.env(?:\.[^/]*)?|[^/]*\.local(?:\.[^/]+)?|[^/]*\.(?:ini|conf|cfg|properties|toml|ya?ml)"
     r"|[^/]*(?:config|settings)[^/]*\.(?:json|js|cjs|mjs|ts))$",
     re.I,
 )
@@ -7985,6 +7986,62 @@ def cited_evidence_at(top, base, manifest_path, root):
     except (ManifestError, ValueError, RecursionError):
         return set()
     return cited_evidence_files(manifest, root) if isinstance(manifest, dict) else set()
+
+
+SCOPE_EXCUSED = "excused"
+
+
+def reviewer_change_verdict(rel, candidate, role, created, started_with, evidence_now, manifest_dir,
+                            manifest_path, own_worklogs, other_reviewers, body=None, pending_citation=False):
+    """How review-scope judges one path a reviewer pass changed.
+
+    Returns '' when a reviewer may change it, SCOPE_EXCUSED for another registered
+    reviewer's worklog, else the line review-scope prints for the violation. The
+    plugin's PreToolUse hook asks the same function before the write lands, so the
+    two cannot drift apart. `body` is the content about to be written (the hook
+    has it before the file does). `pending_citation` is the hook's one extra
+    allowance: a new log, report or image the pass has not cited yet, because
+    citing it is what makes review-scope accept it.
+    """
+    key = os.path.normcase(str(candidate))
+    if candidate.parent.name in ("worklog", "worklogs") and candidate.parent.parent == manifest_dir:
+        if key in own_worklogs:
+            return ""
+        if candidate.suffix.lower() == ".md" and candidate.stem in other_reviewers:
+            return SCOPE_EXCUSED
+        return rel + "  (another agent's worklog)"
+    if inside_manifest_dir(candidate, manifest_dir, manifest_path):
+        return ""
+    if REPORT_PATH_PATTERN.search(rel):
+        return ""
+    suffix = candidate.suffix.lower()
+    new_evidence = (
+        created
+        and suffix in NEW_EVIDENCE_SUFFIXES
+        and not non_evidence_reason(candidate, "gate")
+        and not IGNORED_CONFIG_PATTERN.search(rel)
+    )
+    # Evidence is what the manifest cited when the pass began. The manifest is
+    # in the reviewer's own write surface, so a file it cites only now is
+    # editable only if the pass created it and it is a log, report or image.
+    if key in started_with or key in evidence_now:
+        if key in started_with and suffix not in SOURCE_SUFFIXES and not non_evidence_reason(candidate, "gate"):
+            return ""
+        if new_evidence:
+            return ""
+        if key not in started_with:
+            return rel + "  (cited as evidence only during the pass)"
+    elif pending_citation and new_evidence:
+        return ""
+    if role == "qa" and created:
+        text = body if body is not None else (read_head(candidate) if candidate.is_file() else "")
+        if looks_like_test_file(candidate, text, rel) or TEST_DIR_PATTERN.search(rel):
+            return ""
+    if role == "qa" and not created and candidate.is_file() and looks_like_test_file(
+        candidate, read_head(candidate), rel
+    ):
+        return rel + "  (an existing test: qa adds tests, an implementer changes them)"
+    return rel
 
 
 def cmd_review_scope(args):
@@ -8157,52 +8214,16 @@ def cmd_review_scope(args):
     evidence_now = cited_evidence_files(manifest, root)
     violations = []
     for rel in touched:
-        candidate = (top / rel).resolve()
-        key = os.path.normcase(str(candidate))
         if any(fnmatch.fnmatchcase(rel, pattern.replace("\\", "/")) for pattern in args.ignore or ()):
             continue
-        if candidate.parent.name in ("worklog", "worklogs") and candidate.parent.parent == manifest_dir:
-            if key in own_worklogs:
-                continue
-            if candidate.suffix.lower() == ".md" and candidate.stem in other_reviewers:
-                excused.append(rel)
-                continue
-            violations.append(rel + "  (another agent's worklog)")
-            continue
-        if inside_manifest_dir(candidate, manifest_dir, manifest_path):
-            continue
-        if REPORT_PATH_PATTERN.search(rel):
-            continue
-        # Evidence is what the manifest cited when the pass began. The manifest is
-        # in the reviewer's own write surface, so a file it cites only now is
-        # editable only if the pass created it and it is a log, report or image.
-        if key in started_with or key in evidence_now:
-            if (
-                key in started_with
-                and candidate.suffix.lower() not in SOURCE_SUFFIXES
-                and not non_evidence_reason(candidate, "gate")
-            ):
-                continue
-            if (
-                rel in created
-                and candidate.suffix.lower() in NEW_EVIDENCE_SUFFIXES
-                and not non_evidence_reason(candidate, "gate")
-                and not IGNORED_CONFIG_PATTERN.search(rel)
-            ):
-                continue
-            if key not in started_with:
-                violations.append(rel + "  (cited as evidence only during the pass)")
-                continue
-        if role == "qa" and rel in created:
-            body = read_head(candidate) if candidate.is_file() else ""
-            if looks_like_test_file(candidate, body, rel) or TEST_DIR_PATTERN.search(rel):
-                continue
-        if role == "qa" and rel not in created and candidate.is_file() and looks_like_test_file(
-            candidate, read_head(candidate), rel
-        ):
-            violations.append(rel + "  (an existing test: qa adds tests, an implementer changes them)")
-            continue
-        violations.append(rel)
+        verdict = reviewer_change_verdict(
+            rel, (top / rel).resolve(), role, rel in created, started_with, evidence_now,
+            manifest_dir, manifest_path, own_worklogs, other_reviewers,
+        )
+        if verdict == SCOPE_EXCUSED:
+            excused.append(rel)
+        elif verdict:
+            violations.append(verdict)
     for rel in ignored_changes:
         if not any(fnmatch.fnmatchcase(rel, pattern.replace("\\", "/")) for pattern in args.ignore or ()):
             violations.append(rel + "  (git-ignored configuration)")
@@ -8238,8 +8259,11 @@ def cmd_review_scope(args):
 # agent, refuse only what a rule below matches positively, and on anything not
 # understood (a missing field, an unreadable manifest, no git, an exception) allow
 # and print nothing. The verdict is JSON on stdout; the exit code is always 0.
-# The write-surface rules reuse review-scope's helpers, so the hook refuses
-# nothing that the after-the-fact check would let through.
+#
+# A reviewer's file write is judged by reviewer_change_verdict, the function
+# review-scope judges a changed path with: the hook allows a write exactly when
+# review-scope, run right after it, would not flag that path, with one allowance
+# made before the fact -- a new log, report or image the pass has yet to cite.
 
 HOOK_AGENT_PREFIX = "adminwright:adminwright-"
 HOOK_EVENTS = {
@@ -8251,12 +8275,15 @@ HOOK_EVENTS = {
 HOOK_WRITE_TOOLS = ("Write", "Edit", "NotebookEdit")
 HOOK_DISPATCH_TOOL = "Agent"
 HOOK_READ_ONLY_AGENT = "Explore"  # the built-in read-only search agent
+HOOK_BUILDER_ROLES = ("architect", "implementer")
 HOOK_GIT_TIMEOUT = 5
 HOOK_CHECK_TIMEOUT = 90
 HOOK_STALE_SECONDS = 24 * 3600
 HOOK_REASON_LIMIT = 4000
 HOOK_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
+HOOK_MANIFEST_READ_LIMIT = 50 * 1024 * 1024
 HOOK_ID_PATTERN = re.compile(r"^[^\x00-\x1f]{1,200}$")
+SCHEMA_COPY_NAME = "admin-console.manifest.schema.json"
 
 
 def hooks_disabled():
@@ -8284,34 +8311,126 @@ def hook_native_path(raw):
     return raw
 
 
+def hook_local_hosts():
+    names = {"localhost", "127.0.0.1", "::1", "[::1]", "0--1.ipv6-literal.net"}
+    try:
+        import socket
+        names.add(socket.gethostname().lower())
+    except (ImportError, OSError):
+        pass
+    return names
+
+
+def hook_windows_spelling(raw):
+    """The path Win32 opens for `raw`, spelled the way the rest of the script compares paths.
+
+    \\\\?\\ and \\\\.\\ prefixes go, \\\\?\\UNC\\ becomes \\\\, the local administrative share
+    (\\\\localhost\\C$, \\\\127.0.0.1\\c$, this machine's name) becomes its drive letter,
+    trailing dots and spaces leave every component (Win32 strips them, so `new.ts.`
+    creates `new.ts`), and an alternate data stream (`file:stream`, `file::$DATA`)
+    is judged as the file it belongs to.
+    """
+    text = raw.replace("/", "\\")
+    lowered = text.lower()
+    if lowered.startswith("\\\\?\\unc\\"):
+        text = "\\\\" + text[8:]
+    elif lowered.startswith(("\\\\?\\", "\\\\.\\")) and len(text) > 5 and text[5] == ":":
+        text = text[4:]
+    share = re.match(r"^\\\\([^\\]+)\\([A-Za-z])\$(\\.*)?$", text)
+    if share and share.group(1).lower() in hook_local_hosts():
+        text = share.group(2) + ":" + (share.group(3) or "\\")
+    unc = re.match(r"^(\\\\[^\\]+\\[^\\]+)(.*)$", text)
+    drive = re.match(r"^([A-Za-z]:)(.*)$", text)
+    prefix, rest = (unc.group(1), unc.group(2)) if unc else ((drive.group(1), drive.group(2)) if drive else ("", text))
+    parts = []
+    for part in rest.split("\\"):
+        if part not in ("", ".", ".."):
+            part = part.split(":", 1)[0]
+            stripped = part.rstrip(" .")
+            part = stripped if stripped else part
+        parts.append(part)
+    return prefix + "\\".join(parts)
+
+
+def hook_is_unc(path):
+    return os.name == "nt" and str(path).startswith("\\\\")
+
+
+def hook_spell(raw):
+    raw = hook_native_path(raw.strip())
+    return hook_windows_spelling(raw) if os.name == "nt" else raw
+
+
 def hook_resolve(raw, cwd):
     """The real path a tool call names, resolved against the session's directory, or None."""
     if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
         return None
-    path = Path(hook_native_path(raw.strip()))
+    path = Path(hook_spell(raw))
     if not path.is_absolute():
         if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd:
             return None
-        base = Path(hook_native_path(cwd.strip()))
+        base = Path(hook_spell(cwd))
         if not base.is_absolute():
             return None
         path = base / path
+    if hook_is_unc(path):
+        # A network path is not resolved: an unreachable host would stall the hook.
+        return Path(os.path.normpath(str(path)))
     return Path(os.path.realpath(str(path)))
 
 
-def hook_find_manifest(cwd):
-    """`.admin-console/manifest.json` in the session's directory or the nearest parent."""
-    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd:
-        return None
-    here = Path(hook_native_path(cwd.strip()))
-    if not here.is_absolute():
-        return None
-    here = Path(os.path.realpath(str(here)))
-    for folder in [here] + list(here.parents):
-        candidate = folder / ".admin-console" / "manifest.json"
-        if candidate.is_file():
-            return candidate
+def hook_is_manifest(path):
+    """Whether a file holds an adminwright manifest (a JSON object with manifestVersion)."""
+    try:
+        if not path.is_file() or path.stat().st_size > HOOK_MANIFEST_READ_LIMIT:
+            return False
+        data = loads_bounded(path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and "manifestVersion" in data
+
+
+def hook_manifest_in(folder):
+    """The manifest a folder holds: `.admin-console/manifest.json`, else a manifest file
+    beside a schema copy, which `init` writes next to every manifest, whatever its name."""
+    default = folder / ".admin-console" / "manifest.json"
+    if default.is_file():
+        return default
+    if (folder / SCHEMA_COPY_NAME).is_file():
+        for path in sorted(folder.glob("*.json")):
+            if path.name.lower() != SCHEMA_COPY_NAME and hook_is_manifest(path):
+                return path
     return None
+
+
+def hook_find_manifest(start):
+    """The manifest in `start` (a directory) or its nearest parent that holds one."""
+    if isinstance(start, str):
+        if not start.strip() or "\0" in start:
+            return None
+        here = Path(hook_spell(start))
+        if not here.is_absolute() or hook_is_unc(here):
+            return None
+        here = Path(os.path.realpath(str(here)))
+    elif isinstance(start, Path) and not hook_is_unc(start):
+        here = start
+    else:
+        return None
+    for folder in [here] + list(here.parents):
+        found = hook_manifest_in(folder)
+        if found is not None:
+            return found
+    return None
+
+
+def hook_manifests(cwd, target):
+    """The manifests that may govern a write: above the session's directory, then above the file."""
+    found = []
+    for start in (cwd, target.parent):
+        manifest_path = hook_find_manifest(start)
+        if manifest_path is not None and manifest_path not in found:
+            found.append(manifest_path)
+    return found
 
 
 def hook_git(cwd, *args):
@@ -8334,7 +8453,8 @@ def hook_run_cli(*args):
                               env=env)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, ""
-    return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace").strip()
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    return done.returncode, text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def hook_scope_agent(agent_id):
@@ -8370,10 +8490,14 @@ def hook_deny(reason):
     }}
 
 
-def hook_names_a_manifest(target, manifest_path):
-    if manifest_path is not None and comparable_path(target) == comparable_path(manifest_path):
+def hook_is_manifest_target(target, manifests):
+    key = os.path.normcase(str(target))
+    if any(key == os.path.normcase(str(path)) for path in manifests):
         return True
-    return target.name.lower() == "manifest.json" and target.parent.name.lower() == ".admin-console"
+    if target.name.lower() == "manifest.json" and target.parent.name.lower() == ".admin-console":
+        return True
+    return (not hook_is_unc(target) and (target.parent / SCHEMA_COPY_NAME).is_file()
+            and hook_is_manifest(target))
 
 
 def hook_pre_tool_use(payload, role):
@@ -8402,60 +8526,107 @@ def hook_pre_tool_use(payload, role):
     target = hook_resolve(raw, cwd)
     if target is None:
         return None
-    manifest_path = hook_find_manifest(cwd)
-    if hook_names_a_manifest(target, manifest_path):
+    manifests = hook_manifests(cwd, target)
+    if hook_is_manifest_target(target, manifests):
         return hook_deny(
             "adminwright: no agent edits the manifest by hand; a whole-file write drops every change "
             "other agents made since you read it. Use the CLI instead (add, set, set --append, "
             "remove), which writes it under a lock."
         )
-    if role not in REVIEWER_ROLES or manifest_path is None:
+    if role not in REVIEWER_ROLES or not manifests:
         return None
-    return hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path)
+    return hook_reviewer_write(payload, role, tool, tool_input, target, manifests)
 
 
-def hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path):
-    """A reviewer's write, judged by the rules review-scope applies after the pass."""
-    root = manifest_path.parent.parent
-    ctarget = comparable_path(target)
-    if not path_within(ctarget, comparable_path(root)):
+def hook_scope_reason(role, rel, verdict, existed, source):
+    """The refusal a reviewer reads, for the violation review-scope would report."""
+    gap = " File a gap (add --kind gap) for the change instead; an implementer makes it under its own claim."
+    if verdict.endswith("(another agent's worklog)"):
+        return ("adminwright: " + rel + " is another agent's worklog; a reviewer writes only its own. "
+                "Record what you found as a gap (add --kind gap) instead.")
+    if "(an existing test" in verdict:
+        return ("adminwright: qa adds tests and never changes an existing one (" + rel + ")." + gap)
+    if verdict.endswith("(cited as evidence only during the pass)"):
+        return ("adminwright: " + rel + " existed before this " + role + " pass and was cited as evidence "
+                "only during it, so it is not the pass's to change." + gap)
+    if existed:
+        return ("adminwright: a " + role + " pass does not change files that existed before it began ("
+                + rel + ")." + gap)
+    if source and role == "qa":
+        return ("adminwright: qa adds new test files, and " + rel + " is not one (a test needs a test "
+                "name or folder and a test call)." + gap)
+    if source:
+        return "adminwright: a " + role + " pass writes no source code (" + rel + ")." + gap
+    return ("adminwright: a " + role + " pass does not create " + rel + ": review-scope accepts new "
+            "logs, reports and images the pass cites as evidence" + (" and new tests" if role == "qa" else "")
+            + ", not configuration, scripts or build files." + gap)
+
+
+def hook_record_write(manifest_path, agent_id, rel):
+    """Note a path the reviewer's own file tools were allowed to write, for the stop check."""
+    if not hook_valid_id(agent_id):
+        return
+    state_path = hook_state_path(manifest_path, agent_id)
+    state = hook_read_state(state_path)
+    if state is None:
+        return
+    wrote = str_items(state.get("wrote"))
+    if rel not in wrote:
+        state["wrote"] = wrote + [rel]
+        hook_write_state(state_path, state)
+
+
+def hook_reviewer_write(payload, role, tool, tool_input, target, manifests):
+    """A reviewer's write, allowed only where review-scope would not flag the path."""
+    governing = fallback = None
+    for manifest_path in manifests:
+        try:
+            manifest = load_json(manifest_path)
+        except ManifestError:
+            continue
+        root = project_root_of(manifest_path, manifest)
+        entry = (manifest_path, manifest, root)
+        if fallback is None:
+            fallback = entry
+        if path_within(os.path.normcase(str(target)), os.path.normcase(os.path.realpath(str(root)))):
+            governing = entry
+            break
+    context = governing or fallback
+    if context is None:
         return None
-    try:
-        manifest = load_json(manifest_path)
-    except ManifestError:
-        return None
-    found = hook_git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+    manifest_path, manifest, root = context
+    if hook_is_unc(target) and governing is None:
+        return hook_deny(
+            "adminwright: a " + role + " pass does not write to a network path (" + str(target) + "). "
+            "Write inside the project, or file a gap (add --kind gap) for the change instead."
+        )
+    found = hook_git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir")
     if found is None or found[0] != 0:
         return None  # no git: review-scope cannot run here either
     lines = [line.strip() for line in found[1].splitlines() if line.strip()]
-    if len(lines) < 2:
+    if len(lines) < 3:
         return None
     top, git_dir = Path(lines[0]), Path(lines[1])
-    if not path_within(ctarget, comparable_path(top)):
-        return None
+    common = Path(lines[2])
+    if not common.is_absolute():
+        common = Path(root) / common
+    ctarget = os.path.normcase(str(target))
+    for folder in (git_dir, common):
+        if path_within(ctarget, comparable_path(folder)):
+            return hook_deny(
+                "adminwright: a " + role + " pass does not write inside the git directory ("
+                + str(target) + "); git's files and review-scope's starting point live there. File a gap "
+                "(add --kind gap) instead."
+            )
+    if governing is None or not path_within(ctarget, comparable_path(top)):
+        return None  # outside the project: not a reviewer's write surface to judge
     rel = Path(os.path.relpath(str(target), os.path.realpath(str(top)))).as_posix()
     if rel.startswith("../") or rel == "..":
         return None
     manifest_dir = manifest_path.parent
-
-    if target.parent.name in ("worklog", "worklogs") and (
-            comparable_path(target.parent.parent) == comparable_path(manifest_dir)):
-        owner = find_agent(manifest, target.stem) if target.suffix.lower() == ".md" else None
-        owner_role = text_of(owner.get("role")) if owner else ""
-        if owner is not None and owner_role not in REVIEWER_ROLES:
-            return hook_deny(
-                "adminwright: " + rel + " is the worklog of " + target.stem + ", a registered "
-                + (owner_role or "agent") + "; a reviewer writes only its own worklog. Record what you "
-                "found as a gap (add --kind gap) instead."
-            )
-        return None
-    if inside_manifest_dir(target, manifest_dir, manifest_path):
-        return None
-    if REPORT_PATH_PATTERN.search(rel):
-        return None
+    agent_id = payload.get("agent_id")
 
     baseline = None
-    agent_id = payload.get("agent_id")
     if hook_valid_id(agent_id):
         scope_agent = hook_scope_agent(agent_id)
         for source in (scope_mirror_in(git_dir, manifest_path, scope_agent),
@@ -8466,6 +8637,21 @@ def hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path):
                 except ManifestError:
                     baseline = None
                 break
+
+    # Git-ignored files: review-scope sees only the ones that are configuration.
+    if not inside_manifest_dir(target, manifest_dir, manifest_path):
+        ignored_before = baseline.get("ignored") if baseline is not None else None
+        known_config = isinstance(ignored_before, dict) and rel in ignored_before
+        probe = None if known_config else hook_git(top, "check-ignore", "-q", "--", rel)
+        if known_config or (probe is not None and probe[0] == 0):
+            if known_config or IGNORED_CONFIG_PATTERN.search(rel):
+                return hook_deny(
+                    "adminwright: " + rel + " is git-ignored configuration; a " + role + " pass does not "
+                    "change it. File a gap (add --kind gap) for the change instead."
+                )
+            hook_record_write(manifest_path, agent_id, rel)
+            return None  # ignored output, which review-scope does not see either
+
     if baseline is not None:
         base = baseline["head"]
     else:
@@ -8478,47 +8664,65 @@ def hook_reviewer_write(payload, role, tool, tool_input, target, manifest_path):
     if not existed and base:
         probe = hook_git(top, "cat-file", "-e", base + ":" + rel)
         existed = probe is not None and probe[0] == 0
-    suffix = target.suffix.lower()
 
-    if existed:
-        evidence = set(str_items(baseline.get("evidence"))) if baseline is not None else set()
-        try:
-            evidence |= cited_evidence_files(manifest, project_root_of(manifest_path, manifest))
-        except (OSError, ValueError):
-            pass
-        if (os.path.normcase(str(target)) in evidence and suffix not in SOURCE_SUFFIXES
-                and not non_evidence_reason(target, "gate")):
-            return None
-        if role == "qa" and target.is_file() and looks_like_test_file(target, read_head(target), rel):
-            return hook_deny(
-                "adminwright: qa adds tests and never changes an existing one (" + rel + "). File a gap "
-                "(add --kind gap) for an implementer to change it under its own claim."
-            )
-        return hook_deny(
-            "adminwright: a " + role + " pass does not change files that existed before it began ("
-            + rel + "). File a gap (add --kind gap) naming the file and the defect; an implementer "
-            "changes it under its own claim."
-        )
-    if suffix not in SOURCE_SUFFIXES:
-        return None
-    if role == "qa":
-        body = tool_input.get("content") if tool == "Write" else None
-        if not isinstance(body, str):
-            body = read_head(target) if target.is_file() else ""
-        if looks_like_test_file(target, body, rel) or TEST_DIR_PATTERN.search(rel):
-            return None
-    ignored = hook_git(top, "check-ignore", "-q", "--", rel)
-    if ignored is not None and ignored[0] == 0 and not IGNORED_CONFIG_PATTERN.search(rel):
-        return None  # git-ignored output, which review-scope does not see either
-    if role == "qa":
-        return hook_deny(
-            "adminwright: qa adds new test files, and " + rel + " is not one (a test needs a test name "
-            "or folder and a test call). If it is a fix, file a gap (add --kind gap) for an implementer."
-        )
-    return hook_deny(
-        "adminwright: a " + role + " pass writes no source code (" + rel + "). File a gap (add --kind "
-        "gap) for the defect; an implementer writes the fix under its own claim."
+    try:
+        evidence_now = cited_evidence_files(manifest, root)
+    except (OSError, ValueError):
+        evidence_now = set()
+    # The citations the pass began with; the current ones only when no start was recorded.
+    if baseline is not None and isinstance(baseline.get("evidence"), list):
+        started_with = set(str_items(baseline["evidence"]))
+    else:
+        started_with = set(evidence_now)
+    registered = {text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")}
+    other_reviewers = {
+        text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")
+        if text_of(item.get("role")) in REVIEWER_ROLES
+    }
+    # The reviewer's own worklog: an unregistered name may be its own (the stop
+    # check ignores those too); a registered builder's never is.
+    own_worklogs = set()
+    if target.suffix.lower() == ".md" and target.stem not in registered:
+        own_worklogs.add(os.path.normcase(str(target)))
+    body = tool_input.get("content") if tool == "Write" and isinstance(tool_input.get("content"), str) else None
+    verdict = reviewer_change_verdict(
+        rel, target, role, not existed, started_with, evidence_now, manifest_dir, manifest_path,
+        own_worklogs, other_reviewers, body=body, pending_citation=True,
     )
+    if not verdict or verdict == SCOPE_EXCUSED:
+        hook_record_write(manifest_path, agent_id, rel)
+        return None
+    return hook_deny(hook_scope_reason(role, rel, verdict, existed, target.suffix.lower() in SOURCE_SUFFIXES))
+
+
+def hook_prune(manifest_path, now):
+    """Remove the hooks' records of passes idle for a day: state, starting point, git-dir copy."""
+    locks = manifest_path.parent / "locks"
+    if not locks.is_dir():
+        return
+    found = hook_git(manifest_path.parent, "rev-parse", "--absolute-git-dir")
+    git_dir = Path(found[1].strip()) if found is not None and found[0] == 0 and found[1].strip() else None
+    for kind in (".state.json", ".scope.json"):
+        for path in sorted(locks.glob("hook-*" + kind)):
+            try:
+                if now - path.stat().st_mtime <= HOOK_STALE_SECONDS:
+                    continue
+            except OSError:
+                continue
+            stem = path.name[: -len(kind)]
+            state_file = locks / (stem + ".state.json")
+            if kind == ".scope.json" and state_file.is_file():
+                continue  # judged with its state file
+            state = hook_read_state(state_file) if kind == ".state.json" else None
+            doomed = [path] if kind == ".scope.json" else [path, locks / (stem + ".scope.json")]
+            agent_id = state.get("agentId") if state else None
+            if git_dir is not None and hook_valid_id(agent_id):
+                doomed.append(scope_mirror_in(git_dir, manifest_path, hook_scope_agent(agent_id)))
+            for victim in doomed:
+                try:
+                    victim.unlink()
+                except OSError:
+                    pass
 
 
 def hook_subagent_start(payload, role):
@@ -8529,6 +8733,8 @@ def hook_subagent_start(payload, role):
     manifest_path = hook_find_manifest(payload.get("cwd"))
     if manifest_path is None:
         return None
+    now = time.time()
+    hook_prune(manifest_path, now)
     state_path = hook_state_path(manifest_path, agent_id)
     state = hook_read_state(state_path)
     if state is None:
@@ -8539,12 +8745,14 @@ def hook_subagent_start(payload, role):
         state = {
             "agentId": agent_id,
             "role": role,
-            "started": time.time(),
+            "started": now,
             "stopped": None,
             "agents": sorted({text_of(item.get("id")) for _p, item in iter_named(manifest, "agents")} - {""}),
         }
     else:
-        state["stopped"] = None  # a resumed subagent keeps its first starting point
+        # A resumed subagent keeps its first starting point, the paths it wrote and
+        # whether it was already held once.
+        state["stopped"] = None
     hook_write_state(state_path, state)
     if role in REVIEWER_ROLES and not scope_baseline_path(manifest_path, hook_scope_agent(agent_id)).is_file():
         hook_run_cli("review-scope", "--manifest", manifest_path, "--agent", hook_scope_agent(agent_id),
@@ -8552,15 +8760,15 @@ def hook_subagent_start(payload, role):
     return None
 
 
-def hook_overlapping(state_dir, state, role, agent_id, now):
-    """Whether another agent of this role ran at any time during this one's pass."""
+def hook_overlapping(state_dir, state, roles, agent_id, now):
+    """Whether an agent of one of `roles` ran at any time during this one's pass."""
     try:
         started = float(state.get("started"))
     except (TypeError, ValueError):
         return True
     for path in state_dir.glob("hook-*.state.json"):
         other = hook_read_state(path)
-        if not other or other.get("role") != role or other.get("agentId") == agent_id:
+        if not other or other.get("role") not in roles or other.get("agentId") == agent_id:
             continue
         try:
             other_start = float(other.get("started"))
@@ -8602,7 +8810,7 @@ def hook_identify(payload, state, manifest, manifest_path, role, now):
     new = [agent for agent in new if agent]
     if len(new) != 1:
         return None
-    if hook_overlapping(manifest_path.parent / "locks", state, role, payload.get("agent_id"), now):
+    if hook_overlapping(manifest_path.parent / "locks", state, (role,), payload.get("agent_id"), now):
         return None
     if not hook_transcript_names(payload.get("agent_transcript_path"), new[0]):
         return None
@@ -8670,8 +8878,53 @@ def hook_unregistered_worklogs(manifest, manifest_path):
     return ignores
 
 
+def hook_scope_paths(text):
+    """The entries review-scope listed as violations: its two-space indented lines."""
+    return [line.strip() for line in text.splitlines() if line.startswith("  ") and line.strip()]
+
+
+def hook_limit(text):
+    return text if len(text) <= HOOK_REASON_LIMIT else text[:HOOK_REASON_LIMIT] + "\n[...]"
+
+
+def hook_reviewer_findings(payload, role, state, manifest, manifest_path, agent_id, now):
+    """(findings the reviewer is held for, findings only reported) from its review-scope check.
+
+    The hook cannot tell who changed a file outside the reviewer's own Write and Edit
+    calls, so it never tells a reviewer to revert one. When an architect or implementer
+    worked during the pass, the findings go to the user and the dispatching session
+    only; otherwise the reviewer is asked to say whether it made the changes.
+    """
+    code, text = hook_run_cli("review-scope", "--manifest", manifest_path, "--agent",
+                              hook_scope_agent(agent_id), *hook_unregistered_worklogs(manifest, manifest_path))
+    if code != 1:
+        return [], []
+    flagged = hook_scope_paths(text)
+    if not flagged:
+        return [], []
+    wrote = set(str_items(state.get("wrote"))) if state else set()
+    own = [entry for entry in flagged if entry.split("  (", 1)[0] in wrote]
+    listing = "\n".join("  " + entry for entry in flagged)
+    own_note = ("\nWritten by your own Write or Edit calls: " + ", ".join(own) + ".") if own else ""
+    builders = state is None or hook_overlapping(
+        manifest_path.parent / "locks", state, HOOK_BUILDER_ROLES, agent_id, now)
+    if builders:
+        return [], [
+            "review-scope flags " + str(len(flagged)) + " path(s) changed during this " + role + " pass "
+            "outside a reviewer's write surface. An architect or implementer was working at the same "
+            "time (or the pass's start was not recorded), so the hook cannot tell who changed them:\n"
+            + listing + own_note
+        ]
+    return [
+        "review-scope flags these paths as changed during your pass, outside a reviewer's write "
+        "surface:\n" + listing + own_note + "\nIf you changed any of them, restore it and file a gap "
+        "(add --kind gap) for the change instead. If you did not change them, say so in your report "
+        "and stop."
+    ], []
+
+
 def hook_subagent_stop(payload, role):
-    """Run the role's exit check; keep the subagent working once if it fails."""
+    """Run the role's exit check; hold the subagent once if it fails, then report."""
     agent_id = payload.get("agent_id")
     if not hook_valid_id(agent_id):
         return None
@@ -8685,46 +8938,46 @@ def hook_subagent_stop(payload, role):
         manifest = load_json(manifest_path)
     except ManifestError:
         manifest = None
-    findings = []
+    hold, report = [], []
     if role == "architect":
         code, text = hook_run_cli("validate", "--manifest", manifest_path, "--phase", "plan")
         if code == 1:
-            findings.append("`validate --phase plan` exits 1:\n" + text)
+            hold.append("`validate --phase plan` exits 1:\n" + text)
     elif role in REVIEWER_ROLES and manifest is not None:
-        code, text = hook_run_cli("review-scope", "--manifest", manifest_path, "--agent",
-                                  hook_scope_agent(agent_id), *hook_unregistered_worklogs(manifest, manifest_path))
-        if code == 1:
-            findings.append("`review-scope` exits 1:\n" + text)
+        held_for, reported = hook_reviewer_findings(payload, role, state, manifest, manifest_path, agent_id, now)
+        hold += held_for
+        report += reported
     if manifest is not None:
         agent = hook_identify(payload, state, manifest, manifest_path, role, now)
         if agent:
-            findings += ["agent " + agent + ": " + line for line in hook_identity_findings(manifest, manifest_path, agent)]
-    if not findings:
-        if state is not None:
-            state["stopped"] = now
-            state.pop("failure", None)
-            hook_write_state(state_path, state)
-        return None
-    report = "\n".join(findings)
-    if len(report) > HOOK_REASON_LIMIT:
-        report = report[:HOOK_REASON_LIMIT] + "\n[...]"
-    if payload.get("stop_hook_active") is not True:
+            hold += ["agent " + agent + ": " + line for line in hook_identity_findings(manifest, manifest_path, agent)]
+    if state is None:
+        state = {"agentId": agent_id, "role": role, "started": now, "stopped": None}
+    already_held = payload.get("stop_hook_active") is True or state.get("held") is True
+    if hold and not already_held:
+        state["held"] = True
+        hook_write_state(state_path, state)
         return {
             "decision": "block",
-            "reason": (
-                "adminwright exit check for this " + role + " pass (plugin hook) failed:\n" + report
-                + "\nFix what is yours to fix and finish your handoff. If you cannot, record why "
-                "(a gap, or your agents[] status handed-off) and stop; this check does not hold you "
-                "a second time."
+            "reason": hook_limit(
+                "adminwright exit check for this " + role + " pass (plugin hook):\n" + "\n".join(hold)
+                + "\nIf you cannot finish, record why (a gap, or your agents[] status handed-off) and "
+                "stop. The hook holds a pass only once: if this still fails when you stop again, the "
+                "findings go to the user instead."
             ),
         }
-    if state is not None:
-        state["stopped"] = now
-        state["failure"] = report
-        state["reported"] = False
+    state["stopped"] = now
+    findings = hold + report
+    if not findings:
+        state.pop("failure", None)
         hook_write_state(state_path, state)
+        return None
+    summary = hook_limit("\n".join(findings))
+    state["failure"] = summary
+    state["reported"] = False
+    hook_write_state(state_path, state)
     return {"systemMessage": "adminwright: the " + role + " pass " + agent_id + " stopped with its exit "
-                             "check still failing:\n" + report}
+                             "check failing:\n" + summary}
 
 
 def hook_post_tool_use(payload):
@@ -8751,9 +9004,9 @@ def hook_post_tool_use(payload):
     return {"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
         "additionalContext": (
-            "adminwright: the " + role + " pass " + agent_id + " stopped with its exit check still "
-            "failing, so its report is not a finished pass. Check it as Dispatch and verify says "
-            "before starting the next pass:\n" + state["failure"]
+            "adminwright: the " + role + " pass " + agent_id + " stopped with its exit check failing, "
+            "so its report is not a finished pass. Check it as Dispatch and verify says before "
+            "starting the next pass:\n" + state["failure"]
         ),
     }}
 

@@ -70,9 +70,12 @@ class HookCase(TempProject):
         (self.root / "src").mkdir()
         (self.root / "src" / "users.ts").write_text("export const list = () => repo.find();\n", encoding="utf-8")
         (self.root / "README.md").write_text("# project\n", encoding="utf-8")
-        (self.root / ".gitignore").write_text("dist/\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("dist/\n.env\n*.local.json\n", encoding="utf-8")
         (self.root / "dist").mkdir()
         (self.root / "dist" / "app.js").write_text("built();\n", encoding="utf-8")
+        (self.root / ".env").write_text("SECRET=1\n", encoding="utf-8")  # git-ignored configuration
+        (self.root / "app.local.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "evidence" / "old.log").write_text("an old run, not cited\n", encoding="utf-8")
         worklog = self.root / ".admin-console" / "worklog"
         worklog.mkdir(parents=True)
         (worklog / "impl-1.md").write_text("# worklog impl-1\n", encoding="utf-8")
@@ -93,7 +96,7 @@ class HookCase(TempProject):
         self.assertNotIn("Traceback", err)
         return json.loads(out) if out.strip() else None
 
-    def payload(self, role, tool, path=None, cwd=None, **tool_input):
+    def payload(self, role, tool, path=None, cwd=None, agent_id=None, **tool_input):
         if path is not None:
             tool_input.setdefault("notebook_path" if tool == "NotebookEdit" else "file_path", str(path))
         if tool == "Write":
@@ -108,12 +111,29 @@ class HookCase(TempProject):
             "tool_use_id": "toolu_01",
         }
         if role is not None:
-            data["agent_id"] = self.agent_id
+            data["agent_id"] = agent_id or self.agent_id
             data["agent_type"] = role if ":" in role or role == "Explore" else agent_type(role)
         return data
 
-    def pre(self, role, tool, path, **tool_input):
-        return self.hook("pre-tool-use", self.payload(role, tool, path, **tool_input))
+    def pre(self, role, tool, path, cwd=None, agent_id=None, **tool_input):
+        return self.hook("pre-tool-use", self.payload(role, tool, path, cwd=cwd, agent_id=agent_id, **tool_input))
+
+    def commit(self, message="more"):
+        self.git("add", "-A")
+        self.git("-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--no-verify", "-m", message)
+
+    def state(self, agent_id=None):
+        path = acm.hook_state_path(self.manifest, agent_id or self.agent_id)
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+    def scope_flags(self, agent_id):
+        """The paths review-scope flags for the hook's starting point, as the stop check runs it."""
+        manifest = self.read()
+        code, out, err = run("review-scope", "--manifest", self.manifest, "--agent", "hook-" + agent_id,
+                             *acm.hook_unregistered_worklogs(manifest, self.manifest))
+        self.assertIn(code, (0, 1), err)
+        return [entry.split("  (", 1)[0] for entry in acm.hook_scope_paths(err)]
 
     def assertDenied(self, verdict, *fragments):
         self.assertIsNotNone(verdict, "expected a refusal")
@@ -237,7 +257,7 @@ class TestReviewerWriteSurface(HookCase):
                 self.assertDenied(self.pre(role, "Write", self.root / "README.md"), "existed before")
                 self.assertDenied(self.pre(role, "Write", self.root / "src" / "fix.ts"))
                 self.assertDenied(self.pre(role, "Write", self.root / ".admin-console" / "worklog" / "impl-1.md"),
-                                  "worklog of impl-1")
+                                  "another agent's worklog")
 
     def test_cited_source_is_still_source(self):
         data = self.read()
@@ -285,6 +305,176 @@ class TestReviewerWriteSurface(HookCase):
         except (OSError, NotImplementedError):
             self.skipTest("symlinks are not available here")
         self.assertDenied(self.pre("ux-reviewer", "Write", link), "src/users.ts")
+
+    def test_the_git_directory_is_never_a_reviewer_s_to_write(self):
+        self.start("security")
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir"))
+        mirror = acm.scope_mirror_in(git_dir, self.manifest.resolve(), "hook-" + self.agent_id)
+        self.assertTrue(mirror.is_file())
+        for path in (self.root / ".git" / "config", self.root / ".git" / "hooks" / "pre-commit",
+                     self.root / ".git" / "info" / "exclude", mirror):
+            with self.subTest(path=path.name):
+                self.assertDenied(self.pre("security", "Write", path), "inside the git directory")
+
+    def test_git_ignored_configuration_is_refused_with_or_without_a_starting_point(self):
+        for started in (False, True):
+            if started:
+                self.start("security")
+            for rel in (".env", "app.local.json", "settings.local.json"):
+                with self.subTest(started=started, rel=rel):
+                    self.assertDenied(self.pre("security", "Write", self.root / rel), "git-ignored configuration")
+        self.assertAllowed(self.pre("security", "Write", self.root / "dist" / "app.js"))
+
+    def test_a_file_cited_only_during_the_pass_is_not_writable(self):
+        self.start("ux-reviewer")
+        data = self.read()
+        data["qualityGates"][0]["evidence"].append("evidence/old.log")
+        self.write(data)
+        self.assertDenied(self.pre("ux-reviewer", "Write", self.root / "evidence" / "old.log"),
+                          "cited as evidence only during it")
+        self.assertAllowed(self.pre("ux-reviewer", "Write", self.root / "evidence" / "tests.log"))
+
+    def test_without_a_starting_point_current_citations_count(self):
+        data = self.read()
+        data["qualityGates"][0]["evidence"].append("evidence/old.log")
+        self.write(data)
+        self.assertAllowed(self.pre("ux-reviewer", "Write", self.root / "evidence" / "old.log"))
+
+    def test_new_configuration_scripts_and_build_files_are_refused(self):
+        for rel in ("Makefile", "Dockerfile", "package.json", "scripts/run.sh", ".github/workflows/ci.yml",
+                    "src/.gitignore", ".env.production", "docker-compose.yml"):
+            for role in REVIEWERS:
+                with self.subTest(rel=rel, role=role):
+                    self.assertDenied(self.pre(role, "Write", self.root / rel, content="x\n"), rel)
+
+    @unittest.skipUnless(os.name == "nt", "Windows path spellings")
+    def test_windows_prefixes_shares_and_trailing_dots_are_normalised(self):
+        target = str(self.root / "src" / "users.ts")
+        rest = target[2:]
+        drive = target[0]
+        for spelling in ("\\\\?\\" + target, "\\\\.\\" + target, "\\\\?\\UNC\\localhost\\" + drive + "$" + rest,
+                         "\\\\localhost\\" + drive + "$" + rest, "\\\\127.0.0.1\\" + drive.lower() + "$" + rest,
+                         target + ".", target + " ", target + ". .", target + "::$DATA", target + ":stream"):
+            with self.subTest(spelling=spelling):
+                self.assertDenied(self.pre("security", "Write", spelling), "src/users.ts")
+        for spelling in (str(self.root / "src" / "new.ts") + ".", str(self.root / "src" / "new.ts") + " ",
+                         "\\\\?\\" + str(self.root / "src" / "new.ts")):
+            with self.subTest(spelling=spelling):
+                self.assertDenied(self.pre("security", "Write", spelling), "writes no source code")
+        self.assertDenied(self.pre("implementer", "Write", "\\\\?\\" + str(self.manifest) + "."), "by hand")
+
+    @unittest.skipUnless(os.name == "nt", "UNC paths are a Windows spelling")
+    def test_other_network_paths_are_refused_to_reviewers(self):
+        self.assertDenied(self.pre("security", "Write", "\\\\fileserver\\share\\notes.md"), "network path")
+        self.assertAllowed(self.pre("implementer", "Write", "\\\\fileserver\\share\\notes.md"))
+
+
+class TestMonorepo(HookCase):
+    """A manifest away from the repository root: found above the session's directory or the file."""
+
+    def setUp(self):
+        super().setUp()
+        self.mono = self.tmp / "mono"
+        admin = self.mono / "apps" / "admin" / ".admin-console"
+        billing = self.mono / "apps" / "billing"
+        api = self.mono / "packages" / "api" / "src"
+        for folder in (admin, billing, api):
+            folder.mkdir(parents=True)
+        schema = (self.root / ".admin-console" / acm.SCHEMA_COPY_NAME).read_bytes()
+        data = self.read()
+        data["projectRoot"] = "../../.."
+        (admin / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        (admin / acm.SCHEMA_COPY_NAME).write_bytes(schema)
+        data["projectRoot"] = "../.."
+        (billing / "console.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        (billing / acm.SCHEMA_COPY_NAME).write_bytes(schema)
+        (api / "x.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        for args in (("init", "-q"), ("add", "-A"),
+                     ("-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                      "commit", "-q", "--no-verify", "-m", "mono")):
+            done = subprocess.run(["git", "-C", str(self.mono)] + list(args), capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_manifest_s_project_root_decides_what_is_in_the_project(self):
+        x_ts = self.mono / "packages" / "api" / "src" / "x.ts"
+        for cwd in (self.mono / "apps" / "admin", self.mono / "apps" / "billing"):
+            with self.subTest(cwd=cwd.name):
+                self.assertDenied(self.pre("security", "Write", x_ts, cwd=cwd), "packages/api/src/x.ts")
+                self.assertDenied(self.pre("security", "Write", x_ts.parent / "new.ts", cwd=cwd), "source")
+
+    def test_a_manifest_under_any_name_is_found_above_the_file(self):
+        console = self.mono / "apps" / "billing" / "console.json"
+        admin = self.mono / "apps" / "admin" / ".admin-console" / "manifest.json"
+        for cwd in (self.mono, self.mono / "packages"):
+            for target in (console, admin):
+                with self.subTest(cwd=cwd.name, target=target.name):
+                    self.assertDenied(self.pre("implementer", "Write", target, cwd=cwd), "by hand")
+        self.assertAllowed(self.pre("implementer", "Write", self.mono / "apps" / "billing" / "other.json",
+                                    cwd=self.mono))
+
+    def test_a_manifest_neither_above_the_session_nor_above_the_file_is_not_found(self):
+        # Documented: from the repository root, apps/admin's manifest governs nothing the hook can see.
+        x_ts = self.mono / "packages" / "api" / "src" / "x.ts"
+        self.assertAllowed(self.pre("security", "Write", x_ts, cwd=self.mono))
+
+
+class TestReviewScopeAgreement(HookCase):
+    """The hook allows a reviewer's write exactly when review-scope, run right after it, would not
+    flag the path. The one allowance made before the fact, a new log or report the pass has yet to
+    cite, is checked after citing it."""
+
+    # (role, path, content, cite after writing)
+    CASES = (
+        ("security", "src/users.ts", "changed();\n", False),
+        ("security", "src/new.ts", "export {};\n", False),
+        ("security", "README.md", "# changed\n", False),
+        ("security", "docs/admin-security.md", "# review\n", False),
+        ("security", "evidence/sec-run.log", "3 checks, 0 findings\n", True),
+        ("security", "evidence/tests.log", "rerun: 0 errors across 118 files\n", False),
+        ("security", "evidence/old.log", "rewritten\n", True),
+        ("security", "Makefile", "all:\n", False),
+        ("security", "package.json", "{}\n", False),
+        ("security", ".github/workflows/ci.yml", "on: push\n", False),
+        ("security", "scripts/run.sh", "echo\n", False),
+        ("security", "src/.gitignore", "*\n", False),
+        ("security", ".env", "SECRET=2\n", False),
+        ("security", "app.local.json", '{"a": 1}\n', False),
+        ("security", ".admin-console/worklog/impl-1.md", "x\n", False),
+        ("security", ".admin-console/worklog/sec-new.md", "# worklog sec-new\n", False),
+        ("security", ".admin-console/locks/notes.txt", "x\n", False),
+        ("ux-reviewer", "dist/app.js", "rebuilt();\n", False),
+        ("ux-reviewer", "evidence/screens.png", "png\n", True),
+        ("qa", "tests/negative/suspend.spec.ts", TEST_BODY, False),
+        ("qa", "tests/user.spec.ts", TEST_BODY, False),
+        ("qa", "src/guard.ts", "export {};\n", False),
+        ("qa", "e2e/helpers.ts", "export {};\n", False),
+    )
+
+    def test_the_hook_and_review_scope_agree_on_every_path_class(self):
+        for role in REVIEWERS:
+            self.start(role, agent_id="agree-" + role)
+        manifest_bytes = self.manifest.read_bytes()
+        disagreements = []
+        for role, rel, content, cite in self.CASES:
+            agent = "agree-" + role
+            target = self.root / rel
+            before = target.read_bytes() if target.is_file() else None
+            allowed = self.pre(role, "Write", target, agent_id=agent, content=content) is None
+            self.touch(rel, content)
+            if cite:
+                data = self.read()
+                data["qualityGates"][0]["evidence"].append(rel)
+                self.write(data)
+            flagged = rel in self.scope_flags(agent)
+            if allowed == flagged:
+                disagreements.append("%s %s: hook %s, review-scope %s" % (
+                    role, rel, "allows" if allowed else "refuses", "flags" if flagged else "passes"))
+            if before is None:
+                target.unlink()
+            else:
+                target.write_bytes(before)
+            self.manifest.write_bytes(manifest_bytes)
+        self.assertEqual(disagreements, [])
 
 
 class TestReviewerStartingPoint(HookCase):
@@ -389,10 +579,6 @@ class TestFailOpen(HookCase):
 
 
 class TestSubagentLifecycle(HookCase):
-    def state(self, agent_id=None):
-        path = acm.hook_state_path(self.manifest, agent_id or self.agent_id)
-        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
-
     def transcript(self, text):
         path = self.tmp / "agent.jsonl"
         path.write_text(json.dumps({"type": "user", "message": text}) + "\n", encoding="utf-8")
@@ -432,13 +618,24 @@ class TestSubagentLifecycle(HookCase):
         self.assertIsNone(self.hook("subagent-stop", dict(payload, hook_event_name="SubagentStop")))
         self.assertEqual(list(bare.iterdir()), [])
 
-    def test_a_reviewer_that_changed_product_code_is_held_once_then_reported(self):
+    def post(self, role, agent_id=None):
+        return self.hook("post-tool-use", {
+            "session_id": "s1", "cwd": str(self.root), "hook_event_name": "PostToolUse", "tool_name": "Agent",
+            "tool_input": {"subagent_type": agent_type(role), "prompt": "x"},
+            "tool_response": {"status": "completed", "agentId": agent_id or self.agent_id, "content": []}})
+
+    def test_with_no_builder_at_work_the_reviewer_is_asked_whether_it_made_the_change(self):
         self.start("ux-reviewer")
         self.touch("src/users.ts", "export const list = () => repo.find({ limit: 5 });\n")
         verdict = self.stop("ux-reviewer")
         self.assertEqual(verdict["decision"], "block")
-        self.assertIn("src/users.ts", verdict["reason"])
-        self.assertIn("does not hold you a second time", verdict["reason"])
+        reason = verdict["reason"]
+        self.assertIn("  src/users.ts", reason)
+        self.assertIn("If you changed any of them, restore it and file a gap", reason)
+        self.assertIn("If you did not change them, say so in your report and stop", reason)
+        self.assertIn("holds a pass only once", reason)
+        self.assertNotIn("Revert", reason, "the hook cannot attribute the change, so it never orders a revert")
+        self.assertNotIn("\r", reason)
         final = self.stop("ux-reviewer", active=True)
         self.assertNotIn("decision", final)
         self.assertIn("src/users.ts", final["systemMessage"])
@@ -463,6 +660,69 @@ class TestSubagentLifecycle(HookCase):
         verdict = self.stop("security")
         self.assertEqual(verdict["decision"], "block")
         self.assertIn("impl-1.md", verdict["reason"])
+
+    def test_while_a_builder_works_the_findings_are_reported_not_held(self):
+        # qa runs behind implementers: their live work must never be called the reviewer's to revert.
+        self.start("qa")
+        self.start("implementer", agent_id="impl-run")
+        self.touch("src/users.ts", "export const list = () => repo.find({ tenant });\n")
+        self.touch("src/billing.ts", "export const charge = 1;\n")
+        verdict = self.stop("qa")
+        self.assertNotIn("decision", verdict, "no hold while a builder was at work")
+        message = verdict["systemMessage"]
+        for fragment in ("src/users.ts", "src/billing.ts", "cannot tell who changed them"):
+            self.assertIn(fragment, message)
+        for instruction in ("Revert", "restore"):
+            self.assertNotIn(instruction, message)
+        self.assertIn("src/billing.ts", self.post("qa")["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_builder_that_stopped_before_the_pass_began_does_not_count(self):
+        self.start("implementer", agent_id="impl-run")
+        self.stop("implementer", agent_id="impl-run")
+        time.sleep(0.05)  # the reviewer starts strictly after the builder stopped
+        self.start("qa")
+        self.touch("src/users.ts", "export const list = () => repo.find({ tenant });\n")
+        self.assertEqual(self.stop("qa")["decision"], "block")
+
+    def test_the_reviewer_s_own_file_writes_are_named(self):
+        self.start("ux-reviewer")
+        self.assertAllowed(self.pre("ux-reviewer", "Write", self.root / "evidence" / "ux-notes.md"))
+        self.assertEqual(self.state()["wrote"], ["evidence/ux-notes.md"])
+        self.touch("evidence/ux-notes.md", "uncited notes\n")  # written, never cited
+        verdict = self.stop("ux-reviewer")
+        self.assertIn("Written by your own Write or Edit calls: evidence/ux-notes.md", verdict["reason"])
+
+    def test_a_resumed_reviewer_is_not_held_a_second_time(self):
+        self.start("ux-reviewer")
+        self.touch("src/users.ts", "export const list = () => repo.find({ limit: 5 });\n")
+        self.assertEqual(self.stop("ux-reviewer")["decision"], "block")
+        self.assertTrue(self.state()["held"])
+        self.start("ux-reviewer")  # resumed: stop_hook_active starts false again
+        again = self.stop("ux-reviewer", active=False)
+        self.assertNotIn("decision", again)
+        self.assertIn("src/users.ts", again["systemMessage"])
+
+    def test_a_long_report_is_cut_to_the_limit(self):
+        self.start("security")
+        for index in range(300):
+            self.touch("src/generated/module_with_a_long_name_%03d.ts" % index, "export {};\n")
+        reason = self.stop("security")["reason"]
+        self.assertIn("[...]", reason)
+        self.assertLess(len(reason), acm.HOOK_REASON_LIMIT + 600)
+
+    def test_records_idle_for_a_day_are_pruned_at_the_next_start(self):
+        self.start("ux-reviewer", agent_id="old-run")
+        state = acm.hook_state_path(self.manifest, "old-run")
+        scope = acm.scope_baseline_path(self.manifest, "hook-old-run")
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir"))
+        mirror = acm.scope_mirror_in(git_dir, self.manifest.resolve(), "hook-old-run")
+        self.assertTrue(state.is_file() and scope.is_file() and mirror.is_file())
+        stale = time.time() - 2 * 24 * 3600
+        for path in (state, scope):
+            os.utime(str(path), (stale, stale))
+        self.start("ux-reviewer", agent_id="new-run")
+        self.assertFalse(state.exists() or scope.exists() or mirror.exists())
+        self.assertTrue(acm.hook_state_path(self.manifest, "new-run").is_file())
 
     def test_a_reviewer_without_a_starting_point_is_not_held(self):
         self.touch("src/users.ts", "export const list = () => repo.find({ limit: 5 });\n")
@@ -550,13 +810,36 @@ class TestLauncher(HookCase):
     def python_path(self):
         return [os.path.dirname(sys.executable)] + os.environ.get("PATH", "").split(os.pathsep)
 
-    def test_the_fast_path_exits_0_with_no_output(self):
-        for payload in (self.payload(None, "Write", self.manifest),
-                        self.payload("Explore", "Write", self.manifest),
-                        self.payload(None, "Write", self.root / "x.md",
-                                     content='{"agent_type": "adminwright:adminwright-qa"}')):
-            code, out, _elapsed = self.launch("pre-tool-use", payload, path_dirs=self.python_path())
-            self.assertEqual((code, out), (0, ""))
+    def stub_interpreters(self):
+        """A PATH entry whose python, python3 and py only leave a marker file and exit 49."""
+        fake = self.tmp / "fake-bin"
+        fake.mkdir(exist_ok=True)
+        marker = self.tmp / "interpreter-started"
+        for name in ("python3", "python", "py"):
+            path = fake / name
+            path.write_text("#!/bin/sh\necho started >> \"$ADMINWRIGHT_TEST_MARKER\"\n"
+                            "echo 'Python was not found'\nexit 49\n", encoding="utf-8")
+            path.chmod(0o755)
+        return str(fake), marker
+
+    def test_the_fast_path_starts_no_interpreter(self):
+        fake, marker = self.stub_interpreters()
+        env = {"ADMINWRIGHT_TEST_MARKER": str(marker)}
+        for label, payload in (
+                ("main session", self.payload(None, "Write", self.manifest)),
+                ("Explore", self.payload("Explore", "Write", self.manifest)),
+                ("content quoting a key", self.payload(None, "Write", self.root / "x.md",
+                                                        content='{"agent_type": "adminwright:adminwright-qa"}'))):
+            with self.subTest(payload=label):
+                code, out, _elapsed = self.launch("pre-tool-use", payload, path_dirs=[fake, self.cat_only()],
+                                                  extra_env=env)
+                self.assertEqual((code, out), (0, ""))
+                self.assertFalse(marker.exists(), label + ": an interpreter was started")
+        # The control: a role agent's call does reach the interpreter, whose failure is swallowed.
+        code, out, _elapsed = self.launch("pre-tool-use", self.payload("implementer", "Write", self.manifest),
+                                          path_dirs=[fake, self.cat_only()], extra_env=env)
+        self.assertEqual((code, out), (0, ""), "a failing interpreter's output is not passed on")
+        self.assertTrue(marker.exists(), "the stand-in interpreter was never tried")
 
     def test_a_refusal_comes_through_end_to_end(self):
         code, out, _elapsed = self.launch("pre-tool-use", self.payload("implementer", "Write", self.manifest),
@@ -567,7 +850,12 @@ class TestLauncher(HookCase):
     def cat_only(self):
         """A PATH entry holding `cat` (the launcher reads stdin with it) and no Python."""
         if os.name == "nt":
-            folder = Path(BASH).resolve().parent.parent / "usr" / "bin"
+            # Git for Windows has bin/bash.exe and usr/bin/bash.exe; cat.exe is only in usr/bin.
+            here = Path(BASH).resolve().parent
+            folder = next((path for path in (here, here.parent / "usr" / "bin")
+                           if (path / "cat.exe").is_file()), None)
+            if folder is None:
+                self.skipTest("no cat.exe beside " + BASH)
         else:
             folder = self.tmp / "cat-only"
             folder.mkdir()
@@ -582,17 +870,48 @@ class TestLauncher(HookCase):
                                           path_dirs=[self.cat_only()])
         self.assertEqual((code, out), (0, ""))
 
-    @unittest.skipIf(os.name == "nt", "a stand-in interpreter needs exec bits")
-    def test_an_interpreter_that_cannot_run_the_script_is_skipped_silently(self):
-        fake = self.tmp / "fake-bin"
-        fake.mkdir()
-        for name in ("python3", "python", "py"):
-            path = fake / name
-            path.write_text("#!/bin/sh\necho 'Python was not found'\nexit 49\n", encoding="utf-8")
-            path.chmod(0o755)
-        code, out, _elapsed = self.launch("pre-tool-use", self.payload("implementer", "Write", self.manifest),
-                                          path_dirs=[str(fake), self.cat_only()])
-        self.assertEqual((code, out), (0, ""), "a failing interpreter's output is not passed on")
+    def command(self, event, root=None):
+        """The command hooks.json gives Claude Code, with the plugin root filled in."""
+        config = json.loads((SKILL_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        event_name = acm.HOOK_EVENTS[event]
+        (group,) = config["hooks"][event_name]
+        return group["hooks"][0]["command"].replace("${CLAUDE_PLUGIN_ROOT}", (root or SKILL_ROOT).as_posix())
+
+    def shells(self):
+        """bash, and the POSIX sh Claude Code uses on macOS and Linux (dash on Debian and Ubuntu)."""
+        found = [BASH]
+        if os.name == "nt":
+            sh = Path(BASH).parent / "sh.exe"
+            found.append(str(sh) if sh.is_file() else None)
+        else:
+            found.append(shutil.which("sh"))
+        return [shell for shell in found if shell]
+
+    def test_the_sourced_command_refuses_and_passes_as_the_script_does(self):
+        env = dict(os.environ)
+        env.pop("ADMINWRIGHT_HOOKS", None)
+        env["PATH"] = os.pathsep.join(self.python_path())
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                for payload, denied in ((self.payload("implementer", "Write", self.manifest), True),
+                                        (self.payload(None, "Write", self.manifest), False)):
+                    done = subprocess.run([shell, "-c", self.command("pre-tool-use")],
+                                          input=json.dumps(payload).encode("utf-8"), capture_output=True, env=env,
+                                          timeout=120)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    out = done.stdout.decode("utf-8", "replace")
+                    if denied:
+                        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+                    else:
+                        self.assertEqual(out, "")
+
+    def test_a_missing_launcher_exits_0(self):
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                done = subprocess.run([shell, "-c", self.command("pre-tool-use", root=self.tmp / "gone")],
+                                      input=json.dumps(self.payload("implementer", "Write", self.manifest)).encode(),
+                                      capture_output=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout), (0, b""), done.stderr)
 
     def test_the_off_switch_is_checked_first(self):
         code, out, _elapsed = self.launch("pre-tool-use", self.payload("implementer", "Write", self.manifest),
