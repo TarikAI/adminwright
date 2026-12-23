@@ -17,6 +17,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cli_helpers import SKILL_ROOT, TempProject, acm, run
 
@@ -715,6 +716,11 @@ class TestSubagentLifecycle(HookCase):
         reason = self.stop("security")["reason"]
         self.assertIn("[...]", reason)
         self.assertLess(len(reason), acm.HOOK_REASON_LIMIT + 600)
+
+    def test_a_check_s_windows_line_ends_are_normalised(self):
+        done = subprocess.CompletedProcess([], 1, b"", b"validate: failed\r\n  first\r\n  second\r\n")
+        with mock.patch.object(acm.subprocess, "run", return_value=done):
+            self.assertEqual(acm.hook_run_cli("validate"), (1, "validate: failed\n  first\n  second"))
 
     def test_records_idle_for_a_day_are_pruned_at_the_next_start(self):
         self.start("ux-reviewer", agent_id="old-run")
